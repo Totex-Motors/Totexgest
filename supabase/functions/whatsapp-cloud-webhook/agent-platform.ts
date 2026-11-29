@@ -31,8 +31,10 @@ export async function tryHandleViaAgentPlatformCloud(args: {
   tenantId?: string | null;
   /** Tipo da mensagem recebida (text, audio, image…) — decide a resposta em áudio (modo mirror). */
   inboundType?: string | null;
+  /** Origem do lead já definida pelo webhook (ex.: tráfego pago = meta_ads) — o deployment não sobrescreve. */
+  keepLeadSource?: boolean;
 }): Promise<boolean> {
-  const { supabase, instanceId, senderPhone, text, messageId, leadId, tenantId, inboundType } = args;
+  const { supabase, instanceId, senderPhone, text, messageId, leadId, tenantId, inboundType, keepLeadSource } = args;
   if (!text || !text.trim()) return false;
 
   // Multi-tenant: sem o tenant da instância não roteamos.
@@ -64,7 +66,7 @@ export async function tryHandleViaAgentPlatformCloud(args: {
   const senderDigits = onlyDigits(senderPhone);
 
   // Marca a origem do lead (ex: stand → source='stand') já na 1ª mensagem.
-  if (cfg.lead_source && leadId) {
+  if (cfg.lead_source && leadId && !keepLeadSource) {
     await supabase.from("leads").update({ source: String(cfg.lead_source) }).eq("id", leadId);
   }
 

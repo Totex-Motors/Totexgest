@@ -107,10 +107,18 @@ Deno.serve(async (req) => {
         // ===== MENSAGENS RECEBIDAS =====
         if (value.messages) {
           for (const msg of value.messages) {
-            // Número dedicado a tráfego pago (metadata.modo = 'trafego_meta'): lead fica no tenant da instância,
-            // no funil do tráfego, e a Nina atende em nome da loja (metadata.loja).
-            const trafego = instance?.metadata?.modo === "trafego_meta" ? { instanceId: instance.id, ...(instance.metadata || {}) } as TrafegoCfg : null;
-            await handleIncomingMessage(supabase, msg, value.contacts, instanceId, instanceTenantId, trafego);
+            // Tráfego pago da Meta — dois jeitos de ligar num número oficial:
+            //  - COMPARTILHADO (o número oficial de sempre): metadata.trafego_meta = { loja, loja_tenant_id,
+            //    pipeline_id, lead_source } → só é tráfego a mensagem que veio de anúncio (objeto `referral`)
+            //    ou de quem já está no funil do tráfego; o resto do número segue igual;
+            //  - DEDICADO: metadata.modo = 'trafego_meta' → toda mensagem do número é de anúncio.
+            // Nos dois o lead fica no tenant da instância, no funil do tráfego, e a Nina atende pela loja.
+            const imd = (instance?.metadata || {}) as Record<string, any>;
+            const trafegoCfg: TrafegoCfg | null = !instance ? null
+              : imd.modo === "trafego_meta" ? { instanceId: instance.id, ...imd, dedicado: true }
+              : imd.trafego_meta?.pipeline_id ? { instanceId: instance.id, ...imd.trafego_meta, dedicado: false }
+              : null;
+            await handleIncomingMessage(supabase, msg, value.contacts, instanceId, instanceTenantId, trafegoCfg);
           }
         }
 
@@ -138,10 +146,10 @@ Deno.serve(async (req) => {
 
 // ==================== HANDLE INCOMING MESSAGE ====================
 
-/** Config do número de tráfego pago (whatsapp_instances.metadata quando metadata.modo = 'trafego_meta'). */
-type TrafegoCfg = { instanceId: string; loja?: string; loja_tenant_id?: string; pipeline_id?: string; lead_source?: string };
+/** Config do tráfego pago do número (whatsapp_instances.metadata.trafego_meta, ou o metadata inteiro no número dedicado). */
+type TrafegoCfg = { instanceId: string; dedicado?: boolean; loja?: string; loja_tenant_id?: string; pipeline_id?: string; lead_source?: string };
 
-async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], instanceId: string | null, tenantId: string | null, trafego: TrafegoCfg | null = null) {
+async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], instanceId: string | null, tenantId: string | null, trafegoCfg: TrafegoCfg | null = null) {
   // Tenant DONO da instância (número oficial). O agente central (agente-stand) é
   // deployado aqui — o roteador V2 precisa deste tenant, NÃO do tenant do lead
   // (que vira a loja após a distribuição). Sem isso, lead em loja = agente mudo.
@@ -275,7 +283,15 @@ async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], i
   // (a janela de 24 h abriu; o discador manda o pedido de permissão na próxima rodada).
   try { await onClienteRespondeu(supabase, cleanPhone, content); } catch (e) { console.error("[Cloud Webhook] awaiting_window:", (e as Error).message); }
 
-  // Número de TRÁFEGO: não segue o "lead mais recente em qualquer loja" — o lead é sempre o do tenant
+  // Esta mensagem é de TRÁFEGO PAGO? (número dedicado: sempre; número compartilhado: veio de anúncio
+  // ou a pessoa já está no funil do tráfego). Erro aqui nunca derruba o fluxo normal.
+  let trafego: TrafegoCfg | null = trafegoCfg?.dedicado ? trafegoCfg : null;
+  if (trafegoCfg && !trafegoCfg.dedicado && tenantId) {
+    try { trafego = await resolveTrafegoCompartilhado(supabase, trafegoCfg, msg, content, cleanPhone, tenantId); }
+    catch (e) { console.error("[Cloud Webhook] tráfego (detecção):", (e as Error).message); }
+  }
+
+  // Mensagem de TRÁFEGO: não segue o "lead mais recente em qualquer loja" — o lead é sempre o do tenant
   // da instância (find_or_create_lead abaixo), pra cair no funil do tráfego mesmo se a pessoa já for
   // cliente da base de alguma loja.
   const { data: lead } = trafego ? { data: null } : await supabase
@@ -396,6 +412,7 @@ async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], i
         leadId: finalLeadId,
         tenantId: instanceTenantId, // agente roteia pelo tenant da INSTÂNCIA (central), não do lead/loja
         inboundType: msgType,       // áudio do lead → agente pode responder em áudio (voice_reply mirror)
+        keepLeadSource: !!trafego,  // lead de anúncio fica como meta_ads (o deployment do número marca "stand")
       });
       if (handledByV2) return; // agente V2 respondeu — não cai no legado
     } catch (e) {
@@ -598,8 +615,40 @@ async function responderPainelIndicador(supabase: any, tenantId: string | null, 
   console.log(`[Cloud Webhook] painel do indicador enviado pra ${phone}`);
 }
 
+/** Dias em que a conversa de quem veio de anúncio continua no modo tráfego sem um novo clique. */
+const TRAFEGO_JANELA_DIAS = 30;
+
 /**
- * TRÁFEGO PAGO (27/11/2026): mensagem que chegou no número dedicado aos anúncios da loja.
+ * Número oficial COMPARTILHADO: decide se ESTA mensagem é de tráfego pago.
+ *  - veio de anúncio/post da Meta (objeto `referral` do Click-to-WhatsApp) → é tráfego, a não ser que o
+ *    anúncio/mensagem cite OUTRA loja participante (aí segue o fluxo normal, que distribui pra loja citada);
+ *  - sem anúncio nesta mensagem → continua no tráfego se o lead do tenant da instância já está no funil
+ *    (leads.metadata.trafego_meta) e falou nos últimos TRAFEGO_JANELA_DIAS dias, e não citou outra loja.
+ */
+async function resolveTrafegoCompartilhado(supabase: any, cfg: TrafegoCfg, msg: any, text: string, phone: string, tenantId: string): Promise<TrafegoCfg | null> {
+  const r = (msg?.referral || null) as Record<string, any> | null;
+  const outraLoja = async (t: string): Promise<boolean> => {
+    if (!cfg.loja_tenant_id || !t.trim()) return false;
+    const citada = await matchStoreTenant(supabase, t);
+    return !!citada && citada !== cfg.loja_tenant_id;
+  };
+  if (r && (r.source_id || r.source_url || r.headline || r.ctwa_clid)) {
+    if (await outraLoja([r.headline, r.body, text].filter(Boolean).join(" "))) return null;
+    return cfg;
+  }
+  const { data: lead } = await supabase.from("leads").select("metadata")
+    .eq("tenant_id", tenantId).ilike("phone", `%${phone.slice(-8)}`)
+    .not("metadata->trafego_meta", "is", null)
+    .order("created_at", { ascending: false }).limit(1).maybeSingle();
+  const tm = (lead?.metadata as any)?.trafego_meta;
+  if (!tm?.ultima_em) return null;
+  if (Date.now() - new Date(tm.ultima_em).getTime() > TRAFEGO_JANELA_DIAS * 86_400_000) return null;
+  if (await outraLoja(text || "")) return null;
+  return cfg;
+}
+
+/**
+ * TRÁFEGO PAGO (27/11/2026): mensagem de quem veio de anúncio da Meta (número compartilhado ou dedicado).
  * Guarda em leads.metadata.trafego_meta o anúncio (objeto `referral` do Click-to-WhatsApp: título, texto,
  * link, id do anúncio, ctwa_clid), a 1ª mensagem e se a pessoa já é cliente da base da loja; marca a origem
  * (source/utm) e move o card no funil do tráfego (rpc trafego_meta_touch — só avança, nunca volta).
@@ -650,7 +699,7 @@ async function absorbTrafegoMeta(supabase: any, leadId: string, cfg: TrafegoCfg,
   const { error } = await supabase.rpc("trafego_meta_touch", { p_lead: leadId, p_stage: prev ? "Nina em atendimento" : "Novo lead (anúncio)" });
   if (error) console.error("[Cloud Webhook] trafego_meta_touch:", error.message);
 
-  // este número atende só por texto (a Nina voz/discador é do outro número oficial)
+  // a pessoa está conversando por texto agora: tira da fila qualquer ligação pendente pra esse telefone
   await supabase.from("nina_call_queue").update({ status: "cancelled", outcome: "trafego_meta_texto", last_error: null, updated_at: now })
     .like("phone", `%${phone.slice(-8)}`).in("status", ["queued", "awaiting_permission"]);
 }

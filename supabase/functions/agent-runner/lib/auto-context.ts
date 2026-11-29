@@ -268,7 +268,9 @@ async function buildSessionContextBlock(
   // === MODO TRÁFEGO PAGO (cliente chegou por anúncio da Meta no número da loja; leads.metadata.trafego_meta) ===
   {
     const tm = (lead?.metadata as any)?.trafego_meta;
-    if (tm?.loja && !(lead?.metadata as any)?.email_reativacao?.loja) {
+    // vale enquanto a conversa do anúncio está viva (o webhook atualiza ultima_em a cada mensagem de tráfego)
+    const viva = tm?.ultima_em ? Date.now() - new Date(tm.ultima_em).getTime() < 30 * 86_400_000 : false;
+    if (tm?.loja && viva && !(lead?.metadata as any)?.email_reativacao?.loja) {
       lines.push(...await regrasTrafegoMeta(tm, lead));
     }
   }
