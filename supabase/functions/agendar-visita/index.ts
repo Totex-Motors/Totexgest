@@ -119,6 +119,13 @@ Deno.serve(async (req) => {
       }
     }
 
+    // Lead de tráfego pago (metadata.trafego_meta): o card anda pra "Visita agendada" no funil do tráfego.
+    // A função não faz nada pra lead que não é de tráfego.
+    if (leadId) {
+      const { error: tmErr } = await sb.rpc("trafego_meta_touch", { p_lead: leadId, p_stage: "Visita agendada" });
+      if (tmErr) console.error("[agendar-visita] trafego_meta_touch:", tmErr.message);
+    }
+
     if (duplicado) {
       return json({
         success: true, agendamento_ids: ids, duplicado: true, equipe_avisada: true, cliente_confirmado: true,

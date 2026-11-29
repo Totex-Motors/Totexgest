@@ -265,6 +265,16 @@ async function buildSessionContextBlock(
     }
   }
 
+  // === MODO TRÁFEGO PAGO (cliente chegou por anúncio da Meta no número da loja; leads.metadata.trafego_meta) ===
+  {
+    const tm = (lead?.metadata as any)?.trafego_meta;
+    // vale enquanto a conversa do anúncio está viva (o webhook atualiza ultima_em a cada mensagem de tráfego)
+    const viva = tm?.ultima_em ? Date.now() - new Date(tm.ultima_em).getTime() < 30 * 86_400_000 : false;
+    if (tm?.loja && viva && !(lead?.metadata as any)?.email_reativacao?.loja) {
+      lines.push(...await regrasTrafegoMeta(tm, lead));
+    }
+  }
+
   // === INDIQUE E GANHE (o cliente chegou pelo link de um indicador; leads.metadata.indicacao) ===
   {
     const ind = (lead?.metadata as any)?.indicacao;
@@ -396,15 +406,7 @@ function appUrlIndique(): string {
  */
 async function regrasVisitaReativacao(loja: string, er: any): Promise<string[]> {
   const out: string[] = [];
-  let unidades: Array<{ nome?: string; endereco?: string; referencia?: string; horario?: string }> = [];
-  try {
-    const { data } = await db.from("config").select("value").eq("key", "VOICE_LOJAS_INFO").maybeSingle();
-    const lista = JSON.parse(String(data?.value || "[]"));
-    const alvo = String(loja).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-    const item = (Array.isArray(lista) ? lista : []).find((l: any) =>
-      String(l?.nome || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes(alvo.split(" ")[0]));
-    unidades = Array.isArray(item?.unidades) ? item.unidades.filter((u: any) => !/stand|totex/i.test(String(u?.nome || ""))) : [];
-  } catch { /* sem config: segue sem endereço */ }
+  const unidades = await unidadesDaLoja(loja);
 
   const carroDele = er?.modelo ? String(er.modelo) : "carro atual";
   out.push(`- 🎯 OBJETIVO DESTA CONVERSA: TRAZER O CLIENTE NA ${loja.toUpperCase()} com DIA e HORA marcados (agendar_visita). FIPE, estoque, simulação e Grazi são o caminho; a conversa só está bem resolvida com a visita marcada.`);
@@ -423,5 +425,56 @@ async function regrasVisitaReativacao(loja: string, er: any): Promise<string[]> 
     for (const u of unidades) out.push(`  • ${u.nome}: ${u.endereco}${u.referencia ? ` (${u.referencia})` : ""}. Horário: ${u.horario}.`);
   }
   out.push(`- Ligação só se ELE pedir. Nada de escassez ("última unidade", "vai sair rápido"), nunca taxa de juros, nunca valor de troca por mensagem.`);
+  return out;
+}
+
+
+type UnidadeLoja = { nome?: string; endereco?: string; referencia?: string; horario?: string };
+
+/** Unidades (endereço, referência, horário) da loja em config VOICE_LOJAS_INFO — mesma fonte da Nina voz. */
+async function unidadesDaLoja(loja: string): Promise<UnidadeLoja[]> {
+  try {
+    const { data } = await db.from("config").select("value").eq("key", "VOICE_LOJAS_INFO").maybeSingle();
+    const lista = JSON.parse(String(data?.value || "[]"));
+    const alvo = String(loja).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    const item = (Array.isArray(lista) ? lista : []).find((l: any) =>
+      String(l?.nome || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").includes(alvo.split(" ")[0]));
+    return Array.isArray(item?.unidades) ? item.unidades.filter((u: any) => !/stand|totex/i.test(String(u?.nome || ""))) : [];
+  } catch { return []; /* sem config: segue sem endereço */ }
+}
+
+/**
+ * MODO TRÁFEGO PAGO (Marco, 27/11/2026): o cliente clicou num anúncio da Meta (Click-to-WhatsApp) da loja e
+ * caiu no número oficial dedicado ("Nina atendimentos"). A Nina atende como Nina da LOJA, fala do carro do
+ * anúncio (estoque da loja) e a meta é VISITA AGENDADA. leads.metadata.trafego_meta é gravado pelo
+ * whatsapp-cloud-webhook (anúncio = objeto `referral` da Meta + 1ª mensagem).
+ */
+async function regrasTrafegoMeta(tm: any, lead: any): Promise<string[]> {
+  const loja = String(tm.loja);
+  const an = (tm.anuncio || {}) as Record<string, any>;
+  const out: string[] = [];
+  const unidades = await unidadesDaLoja(loja);
+  const nome = lead?.name && !/^\+?\d+$/.test(String(lead.name)) && !/cliente|n[aã]o identificado/i.test(String(lead.name)) ? String(lead.name).split(/\s+/)[0] : "";
+
+  out.push("", `📣 MODO TRÁFEGO PAGO — este cliente clicou num ANÚNCIO da ${loja.toUpperCase()} (Instagram/Facebook) e chamou no WhatsApp. Estas regras valem ACIMA da abertura padrão e de qualquer roteiro de stand/totem/shopping (ele NÃO esteve no stand):`);
+  out.push(`- Você é a Nina, da ${loja}. NÃO diga "Totex Motors" nesta conversa. Carros, simulação e visita são na ${loja}: em consultar_estoque passe SEMPRE loja = "${loja}".`);
+  if (an.headline || an.body) out.push(`- Anúncio em que ele clicou: ${[an.headline ? `título "${String(an.headline).slice(0, 200)}"` : "", an.body ? `texto "${String(an.body).slice(0, 400)}"` : ""].filter(Boolean).join(" · ")}`);
+  if (tm.primeira_mensagem) out.push(`- Primeira mensagem dele (texto pronto do anúncio ou o que ele escreveu): "${String(tm.primeira_mensagem).slice(0, 300)}"`);
+  if (tm.carro_interesse) out.push(`- Carro de interesse identificado: ${tm.carro_interesse}`);
+  if (tm.ja_cliente?.modelo) out.push(`- Ele JÁ É CLIENTE da ${loja}: comprou um ${tm.ja_cliente.modelo}${tm.ja_cliente.ultima_compra ? ` em ${String(tm.ja_cliente.ultima_compra).slice(0, 4)}` : ""}. Reconheça isso de forma natural ("que bom te ver de novo") e trate o ${tm.ja_cliente.modelo} como provável carro na troca (confirme, sem dar valor).`);
+  out.push(`- PRIMEIRA RESPOSTA: cumprimente${nome ? ` pelo nome (${nome})` : ""}, diga que é a Nina da ${loja} e vá DIRETO ao carro do anúncio/da mensagem: consultar_estoque (loja = "${loja}", busca = o modelo citado) e mostre o carro (ano, km, cor, preço). Na MESMA resposta já convide pra ver de perto com duas opções de dia e hora. NÃO faça abertura genérica ("que bom que você entrou em contato", "como posso te chamar?")${nome ? " e NÃO pergunte o nome" : "; só pergunte o nome depois de responder o que ele pediu, uma vez"}.`);
+  out.push(`- Se o anúncio/mensagem NÃO citar um carro (anúncio institucional, Black Friday, "quero saber mais"): pergunte em UMA frase o que ele procura (tipo de carro ou faixa de valor) e, assim que disser, mostre 2 opções do estoque da ${loja}. Se o carro do anúncio não estiver mais no estoque, diga isso com naturalidade e mostre 2 parecidos (mesma categoria/faixa).`);
+  out.push(`- Só ofereça carros que vieram do consultar_estoque da ${loja}. Nunca invente carro, preço ou condição; promoção só se constar no anúncio acima.`);
+  out.push(`- 🎯 OBJETIVO: VISITA NA ${loja.toUpperCase()} COM DIA E HORA MARCADOS (agendar_visita). Estoque, simulação e Grazi são o caminho; a conversa só está bem resolvida com a visita marcada.`);
+  out.push(`- COMO CONVIDAR: SEMPRE com DUAS opções concretas de dia e hora dentro do horário da loja (ex.: "amanhã às 10h ou sábado às 11h?"), calculadas com current_time_br. NUNCA pergunte em aberto "qual o melhor dia?". Nunca domingo. Convide cedo (junto do carro) e de novo junto da simulação/Grazi; se ele agradecer e for sair, um último convite leve, sem insistir.`);
+  out.push(`- AO CONFIRMAR: chame agendar_visita (loja = "${loja}"; tipo = "test_drive" se ele quer dirigir, "avaliacao" se o foco é o carro dele na troca, senão "visita"; carro = o carro de interesse; observacoes = unidade + "veio do anúncio da Meta" + o que ele quer ver). Depois confirme com dia, hora, endereço e a referência pra chegar.`);
+  out.push(`- TROCA: se ele tem carro pra dar na troca, o valor sai na avaliação presencial na loja (uns 15 minutos); nunca dê valor nem faixa por mensagem. FIPE só como tabela pública (consultar_fipe), com o mês de referência.`);
+  out.push(`- SIMULAÇÃO: enviar_simulacao/simular_plano com o aviso de estimativa sem CPF + Grazi + cupom. Parcela só em reais, nunca taxa. Diga "simulação", nunca "conta".`);
+  out.push(`- SE NÃO DER AGORA: pergunte quando fica bom e use agendar_lembrete pra retomar na data. Ligação só se ELE pedir.`);
+  if (unidades.length) {
+    out.push(`- UNIDADES DA ${loja.toUpperCase()} (se o carro está numa unidade, a visita é nela):`);
+    for (const u of unidades) out.push(`  • ${u.nome}: ${u.endereco}${u.referencia ? ` (${u.referencia})` : ""}. Horário: ${u.horario}.`);
+  }
+  out.push(`- Nada de escassez ("última unidade", "vai sair rápido", "garanta", "só hoje"). Toda resposta começa respondendo o que ELE acabou de dizer.`);
   return out;
 }

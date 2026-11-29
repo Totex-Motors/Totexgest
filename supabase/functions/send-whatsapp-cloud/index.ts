@@ -32,9 +32,9 @@ interface CloudApiCfg {
   graphUrl: string;
 }
 
-async function loadCfg(supabase: any, tenantId?: string | null): Promise<CloudApiCfg> {
+async function loadCfg(supabase: any, tenantId?: string | null, phoneNumberIdOverride?: string | null): Promise<CloudApiCfg> {
   const token = await requireIntegrationKey(supabase, "WHATSAPP_CLOUD_TOKEN", tenantId);
-  const phoneNumberId = await requireIntegrationKey(supabase, "WHATSAPP_PHONE_NUMBER_ID", tenantId);
+  const phoneNumberId = phoneNumberIdOverride || await requireIntegrationKey(supabase, "WHATSAPP_PHONE_NUMBER_ID", tenantId);
   const geminiKey = await getIntegrationKey(supabase, "GEMINI_API_KEY", tenantId);
   return {
     token,
@@ -42,6 +42,44 @@ async function loadCfg(supabase: any, tenantId?: string | null): Promise<CloudAp
     geminiKey,
     graphUrl: `https://graph.facebook.com/v22.0/${phoneNumberId}/messages`,
   };
+}
+
+/**
+ * MAIS DE UM NÚMERO OFICIAL na mesma conta (27/11/2026: número de tráfego "Nina atendimentos" além do
+ * IAP - OFICIAL). A resposta sai pelo número em que o cliente falou: instance_id explícito → instância da
+ * mensagem (typing) → instância da ÚLTIMA mensagem recebida desse telefone → padrão (config
+ * WHATSAPP_PHONE_NUMBER_ID). Quem só falou com o número principal continua exatamente como antes.
+ */
+async function resolveSender(
+  supabase: any, opts: { instanceId?: string | null; messageId?: string | null; phone?: string | null },
+): Promise<{ instanceId: string | null; phoneNumberId: string | null }> {
+  const pick = async (id: string | null | undefined) => {
+    if (!id) return null;
+    const { data } = await supabase.from("whatsapp_instances").select("id, provider, metadata, phone_number_id").eq("id", id).maybeSingle();
+    const pn = data?.provider === "meta_cloud" ? String(data?.metadata?.phone_number_id || data?.phone_number_id || "") : "";
+    return pn ? { instanceId: data.id as string, phoneNumberId: pn } : null;
+  };
+  try {
+    const explicit = await pick(opts.instanceId);
+    if (explicit) return explicit;
+    if (opts.messageId) {
+      const { data: m } = await supabase.from("whatsapp_messages").select("instance_id").eq("message_id", opts.messageId).maybeSingle();
+      const byMsg = await pick(m?.instance_id);
+      if (byMsg) return byMsg;
+    }
+    const digits = String(opts.phone || "").replace(/\D/g, "");
+    if (digits.length >= 10) {
+      const jid = `${digits.startsWith("55") ? digits : `55${digits}`}@s.whatsapp.net`;
+      const { data: last } = await supabase.from("whatsapp_messages").select("instance_id")
+        .eq("remote_jid", jid).eq("is_from_me", false).not("instance_id", "is", null)
+        .order("created_at", { ascending: false }).limit(1).maybeSingle();
+      const byLast = await pick(last?.instance_id);
+      if (byLast) return byLast;
+    }
+  } catch (e) {
+    console.error("[Cloud API] resolveSender:", (e as Error).message);
+  }
+  return { instanceId: null, phoneNumberId: null };
 }
 
 Deno.serve(async (req) => {
@@ -64,7 +102,8 @@ Deno.serve(async (req) => {
     if (action === "typing") {
       if (caller.user && !caller.user.superadmin) return deny("só interno", 403);
       if (!body.message_id) return jsonRes({ error: "message_id required" }, 400);
-      const cfg = await loadCfg(supabase, bodyTenantId ?? null);
+      const snd = await resolveSender(supabase, { instanceId: body.instance_id, messageId: body.message_id });
+      const cfg = await loadCfg(supabase, bodyTenantId ?? null, snd.phoneNumberId);
       const r = await callCloudAPI({ messaging_product: "whatsapp", status: "read", message_id: body.message_id, typing_indicator: { type: "text" } }, cfg);
       return jsonRes({ success: r.ok, ...(r.ok ? {} : { error: r.data?.error?.message || "typing falhou" }) });
     }
@@ -93,14 +132,14 @@ Deno.serve(async (req) => {
         .maybeSingle();
       tenantId = lead?.tenant_id ?? null;
     }
-    const cfg = await loadCfg(supabase, tenantId);
-
     // Normalizar telefone
     const cleanPhone = phone.replace(/\D/g, "");
     const formattedPhone = cleanPhone.startsWith("55") ? cleanPhone : `55${cleanPhone}`;
 
-    // Buscar instância oficial
-    const instanceId = await getOfficialInstanceId(supabase);
+    // Número de saída: o mesmo em que o cliente falou (ver resolveSender); senão o padrão
+    const sender = await resolveSender(supabase, { instanceId: body.instance_id, phone: formattedPhone });
+    const cfg = await loadCfg(supabase, tenantId, sender.phoneNumberId);
+    const instanceId = sender.instanceId || await getOfficialInstanceId(supabase);
 
     let result;
 
