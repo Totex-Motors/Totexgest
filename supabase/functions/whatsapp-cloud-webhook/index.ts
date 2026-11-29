@@ -95,7 +95,7 @@ Deno.serve(async (req) => {
         // Buscar instância oficial pelo phone_number_id
         const { data: instance } = await supabase
           .from("whatsapp_instances")
-          .select("id, name, tenant_id")
+          .select("id, name, tenant_id, metadata")
           .eq("metadata->>phone_number_id", phoneNumberId)
           .maybeSingle();
 
@@ -107,7 +107,10 @@ Deno.serve(async (req) => {
         // ===== MENSAGENS RECEBIDAS =====
         if (value.messages) {
           for (const msg of value.messages) {
-            await handleIncomingMessage(supabase, msg, value.contacts, instanceId, instanceTenantId);
+            // Número dedicado a tráfego pago (metadata.modo = 'trafego_meta'): lead fica no tenant da instância,
+            // no funil do tráfego, e a Nina atende em nome da loja (metadata.loja).
+            const trafego = instance?.metadata?.modo === "trafego_meta" ? { instanceId: instance.id, ...(instance.metadata || {}) } as TrafegoCfg : null;
+            await handleIncomingMessage(supabase, msg, value.contacts, instanceId, instanceTenantId, trafego);
           }
         }
 
@@ -135,7 +138,10 @@ Deno.serve(async (req) => {
 
 // ==================== HANDLE INCOMING MESSAGE ====================
 
-async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], instanceId: string | null, tenantId: string | null) {
+/** Config do número de tráfego pago (whatsapp_instances.metadata quando metadata.modo = 'trafego_meta'). */
+type TrafegoCfg = { instanceId: string; loja?: string; loja_tenant_id?: string; pipeline_id?: string; lead_source?: string };
+
+async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], instanceId: string | null, tenantId: string | null, trafego: TrafegoCfg | null = null) {
   // Tenant DONO da instância (número oficial). O agente central (agente-stand) é
   // deployado aqui — o roteador V2 precisa deste tenant, NÃO do tenant do lead
   // (que vira a loja após a distribuição). Sem isso, lead em loja = agente mudo.
@@ -269,7 +275,10 @@ async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], i
   // (a janela de 24 h abriu; o discador manda o pedido de permissão na próxima rodada).
   try { await onClienteRespondeu(supabase, cleanPhone, content); } catch (e) { console.error("[Cloud Webhook] awaiting_window:", (e as Error).message); }
 
-  const { data: lead } = await supabase
+  // Número de TRÁFEGO: não segue o "lead mais recente em qualquer loja" — o lead é sempre o do tenant
+  // da instância (find_or_create_lead abaixo), pra cair no funil do tráfego mesmo se a pessoa já for
+  // cliente da base de alguma loja.
+  const { data: lead } = trafego ? { data: null } : await supabase
     .from("leads")
     .select("id, tenant_id")
     .ilike("phone", `%${last8}`)
@@ -292,7 +301,7 @@ async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], i
         p_tenant: routedTenantId,
         p_phone: cleanPhone,
         p_name: contactName !== cleanPhone ? contactName : null,
-        p_source: "whatsapp",
+        p_source: trafego ? (trafego.lead_source || "meta_ads") : "whatsapp",
         p_lead_kind: "buyer",
         p_metadata: {},
       });
@@ -301,6 +310,11 @@ async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], i
       leadFoiCriadoAgora = !!foc?.created;
       console.log(`[Cloud Webhook] ${foc?.created ? "Created new" : "Reused"} lead: ${finalLeadId} (tenant ${routedTenantId})`);
     }
+  }
+
+  // Tráfego pago: guarda o anúncio (referral da Meta) + 1ª mensagem no lead e põe no funil do tráfego
+  if (finalLeadId && trafego) {
+    try { await absorbTrafegoMeta(supabase, finalLeadId, trafego, msg, content, cleanPhone); } catch (e) { console.error("[Cloud Webhook] tráfego meta:", (e as Error).message); }
   }
 
   // Clique no botão do e-mail de reativação da loja parceira (texto pronto "Sou cliente da Cardoso…")
@@ -348,7 +362,8 @@ async function handleIncomingMessage(supabase: any, msg: any, contacts: any[], i
   // loja com um tenant que participa da distribuição (destino de handoff ativo)
   // e, se for diferente da loja atual do lead, distribui (cria o lead na loja +
   // avisa o grupo dela). Idempotente e nunca quebra o fluxo do webhook.
-  if (content && content.trim() && finalLeadId) {
+  // (número de tráfego não distribui: o lead fica no funil do tráfego e a Nina agenda pela loja)
+  if (content && content.trim() && finalLeadId && !trafego) {
     try {
       const targetTenant = await matchStoreTenant(supabase, content);
       if (targetTenant && targetTenant !== tenantId) {
@@ -581,6 +596,63 @@ async function responderPainelIndicador(supabase: any, tenantId: string | null, 
     body: JSON.stringify({ action: "send_text", phone, text: msg, lead_id: leadId, tenant_id: tenantId, sent_by: "indique_painel" }),
   });
   console.log(`[Cloud Webhook] painel do indicador enviado pra ${phone}`);
+}
+
+/**
+ * TRÁFEGO PAGO (27/11/2026): mensagem que chegou no número dedicado aos anúncios da loja.
+ * Guarda em leads.metadata.trafego_meta o anúncio (objeto `referral` do Click-to-WhatsApp: título, texto,
+ * link, id do anúncio, ctwa_clid), a 1ª mensagem e se a pessoa já é cliente da base da loja; marca a origem
+ * (source/utm) e move o card no funil do tráfego (rpc trafego_meta_touch — só avança, nunca volta).
+ * O agente lê isso em agent-runner/lib/auto-context.ts (MODO TRÁFEGO PAGO).
+ */
+async function absorbTrafegoMeta(supabase: any, leadId: string, cfg: TrafegoCfg, msg: any, text: string, phone: string): Promise<void> {
+  const { data: lead } = await supabase.from("leads").select("tenant_id, metadata, utm_source, utm_campaign, utm_content").eq("id", leadId).maybeSingle();
+  if (!lead) return;
+  const md = (lead.metadata || {}) as Record<string, any>;
+  const prev = (md.trafego_meta || null) as Record<string, any> | null;
+  const now = new Date().toISOString();
+  const r = (msg?.referral || null) as Record<string, any> | null;
+  const anuncio = r ? {
+    source_id: r.source_id || null, source_type: r.source_type || null, source_url: r.source_url || null,
+    headline: r.headline || null, body: r.body || null, media_type: r.media_type || null,
+    media_url: r.image_url || r.video_url || r.thumbnail_url || null, ctwa_clid: r.ctwa_clid || null, em: now,
+  } : null;
+
+  // já é cliente da base da loja? (carteira importada — base_clientes)
+  let jaCliente: Record<string, any> | null = prev?.ja_cliente || null;
+  if (!prev && cfg.loja_tenant_id) {
+    const { data: b } = await supabase.from("base_clientes").select("nome, ultimo_modelo, ultima_compra")
+      .eq("tenant_id", cfg.loja_tenant_id).like("telefone_norm", `%${phone.slice(-8)}`).order("ultima_compra", { ascending: false }).limit(1).maybeSingle();
+    if (b?.ultimo_modelo) jaCliente = { nome: b.nome, modelo: b.ultimo_modelo, ultima_compra: b.ultima_compra };
+  }
+
+  const marca = {
+    ...(prev || {}),
+    loja: cfg.loja || prev?.loja || null, loja_tenant_id: cfg.loja_tenant_id || prev?.loja_tenant_id || null,
+    instance_id: cfg.instanceId, pipeline_id: cfg.pipeline_id || prev?.pipeline_id || null,
+    em: prev?.em || now, ultima_em: now, mensagens: Number(prev?.mensagens || 0) + 1,
+    primeira_mensagem: prev?.primeira_mensagem || (text && !/^\[.+\]$/.test(text.trim()) ? text.slice(0, 500) : null),
+    // 1º anúncio fica; se ele clicar em outro anúncio depois, o mais recente vai em anuncio_recente
+    anuncio: prev?.anuncio || anuncio,
+    ...(anuncio && prev?.anuncio && prev.anuncio.source_id !== anuncio.source_id ? { anuncio_recente: anuncio } : {}),
+    ja_cliente: jaCliente,
+  };
+  const src = cfg.lead_source || "meta_ads";
+  await supabase.from("leads").update({
+    metadata: { ...md, trafego_meta: marca },
+    source: src,
+    utm_source: lead.utm_source || "meta_ads",
+    utm_campaign: lead.utm_campaign || (anuncio?.headline ? String(anuncio.headline).slice(0, 120) : null),
+    utm_content: lead.utm_content || anuncio?.source_id || null,
+    last_interaction_at: now,
+  }).eq("id", leadId);
+
+  const { error } = await supabase.rpc("trafego_meta_touch", { p_lead: leadId, p_stage: prev ? "Nina em atendimento" : "Novo lead (anúncio)" });
+  if (error) console.error("[Cloud Webhook] trafego_meta_touch:", error.message);
+
+  // este número atende só por texto (a Nina voz/discador é do outro número oficial)
+  await supabase.from("nina_call_queue").update({ status: "cancelled", outcome: "trafego_meta_texto", last_error: null, updated_at: now })
+    .like("phone", `%${phone.slice(-8)}`).in("status", ["queued", "awaiting_permission"]);
 }
 
 async function absorbEmailClick(supabase: any, leadId: string, phone: string, text: string): Promise<void> {
