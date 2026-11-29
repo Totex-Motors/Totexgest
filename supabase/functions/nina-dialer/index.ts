@@ -293,8 +293,13 @@ Deno.serve(async (req) => {
     // venda o cliente precisa sentir que o carro DELE interessa — "é pra entender melhor as condições
     // do seu HR-V, ele nos interessa muito". Sem valor, sem faixa (trava): isso é na ligação/avaliação.
     const pb = brief?.playbook || row.playbook || "descobrir";
-    const carroDele = brief?.carro_do_cliente?.fala || brief?.carro_do_cliente?.descricao || null;
-    const carroVisto = brief?.carro_interesse_fala || brief?.carro_interesse || null;
+    // Trava: nome de carro só entra se for texto limpo (nunca "[object Object]", "undefined", "null").
+    const nomeCarro = (v: unknown): string | null => {
+      const t = typeof v === "string" ? v.trim() : "";
+      return t && !/\[object|\bundefined\b|\bnull\b/i.test(t) ? t : null;
+    };
+    const carroDele = nomeCarro(brief?.carro_do_cliente?.fala) || nomeCarro(brief?.carro_do_cliente?.descricao);
+    const carroVisto = nomeCarro(brief?.carro_interesse_fala) || nomeCarro(brief?.carro_interesse);
     // Cliente que veio do e-mail de reativação de uma loja parceira (ligação pedida pelo cliente): a Nina é da LOJA.
     const lojaEmail = String((brief as any)?.email_reativacao_loja || (await sb.from("leads").select("metadata").eq("id", row.lead_id).maybeSingle()).data?.metadata?.email_reativacao?.loja || "");
     const marca = lojaEmail || ninaBrand(store);

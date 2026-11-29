@@ -118,13 +118,18 @@ export async function buildLeadBrief(sb: SupabaseClient, leadId: string, opts: {
 
   // ── carro do cliente (quem vende/troca) + FIPE ──
   const { data: sv } = await sb.from("seller_vehicles")
-    .select("id, brand, model, version, year_model, km, has_financing, expected_price, status")
+    .select("id, brand, model, version, description, year_model, km, has_financing, expected_price, status")
     .in("lead_id", siblingIds).order("created_at", { ascending: false }).limit(1).maybeSingle();
   let carroDoCliente: LeadBrief["carro_do_cliente"] = null;
-  if (sv && (sv.brand || sv.model)) {
+  // A captação da promotora só preenche marca/modelo quando consulta a placa; sem placa grava só o
+  // texto livre em description ("Fast back", "Honda fit") — antes isso era ignorado e a Nina abria
+  // com "o seu carro" (Maiara e Rafaela, 28/11).
+  const svTexto = String(sv?.description || "").trim();
+  if (sv && (sv.brand || sv.model || svTexto)) {
+    const marcaModelo = [sv.brand, sv.model].filter(Boolean).join(" ") || svTexto;
     carroDoCliente = {
-      descricao: [sv.brand, sv.model, sv.version].filter(Boolean).join(" "),
-      fala: spokenCarName([sv.brand, sv.model].filter(Boolean).join(" ")),
+      descricao: [sv.brand, sv.model, sv.version].filter(Boolean).join(" ") || svTexto,
+      fala: spokenCarName(marcaModelo),
       ano: sv.year_model ?? null, km: sv.km ?? null, financiado: sv.has_financing ?? null,
       expectativa: sv.expected_price ? brl(Number(sv.expected_price)) : null,
     };
@@ -183,7 +188,19 @@ export async function buildLeadBrief(sb: SupabaseClient, leadId: string, opts: {
   const intencaoTexto = { vender: "quer VENDER o carro", trocar: "quer TROCAR o carro por outro", comprar: "quer COMPRAR um carro", descobrir: "intenção ainda não registrada — descobrir na conversa" }[playbook];
 
   // ── carro de interesse / loja (comprador) ──
-  let carroInteresse: string | null = md.veiculo_interesse_texto || (md.vehicle ? [md.vehicle.brand, md.vehicle.model, md.vehicle.version, md.vehicle.year].filter(Boolean).join(" ") : null) || sq.veiculo_interesse || null;
+  // Carro pode vir como TEXTO ou como OBJETO (a captação grava seller_qualification.veiculo_interesse =
+  // { titulo, loja, preco, vehicle_id… }). Objeto cru virava "[object Object]" na abertura da Nina
+  // ("na troca pelo [object Object]" — 28 mensagens desde 17/10, Maiara 28/11).
+  const carroTexto = (v: unknown): string | null => {
+    if (!v) return null;
+    if (typeof v === "string") return v.trim() || null;
+    if (typeof v !== "object") return null;
+    const o = v as Record<string, any>;
+    const t = o.titulo || o.title || o.description || o.nome;
+    if (typeof t === "string" && t.trim()) return t.trim();
+    return [o.brand || o.marca, o.model || o.modelo, o.version || o.versao, o.year || o.ano].filter((x) => typeof x === "string" || typeof x === "number").join(" ").trim() || null;
+  };
+  let carroInteresse: string | null = carroTexto(md.veiculo_interesse_texto) || carroTexto(md.vehicle) || carroTexto(sq.veiculo_interesse) || null;
   let lojaRef: string | null = md.marketplace_store_name || md.store?.name || md.credere_store_name || null;
   if (phone) {
     const { data: sess } = await sb.from("agents_sessions").select("working_memory")
@@ -191,13 +208,7 @@ export async function buildLeadBrief(sb: SupabaseClient, leadId: string, opts: {
       .order("created_at", { ascending: false }).limit(1).maybeSingle();
     const wm = (sess?.working_memory || {}) as Record<string, any>;
     // wm.vehicle pode ser OBJETO (do intake do stand) — virava "[object Object]" no reaquecimento (14/10)
-    const wmCar = (v: unknown): string | null => {
-      if (!v) return null;
-      if (typeof v === "string") return v;
-      const o = v as Record<string, any>;
-      return [o.titulo || o.title || o.description, !o.titulo && !o.title && !o.description ? [o.brand || o.marca, o.model || o.modelo, o.version || o.versao, o.year || o.ano].filter(Boolean).join(" ") : null].filter(Boolean)[0] || null;
-    };
-    carroInteresse = carroInteresse || wmCar(wm.carro) || wmCar(wm.vehicle) || null;
+    carroInteresse = carroInteresse || carroTexto(wm.carro) || carroTexto(wm.vehicle) || null;
     lojaRef = lojaRef || wm.owner_label || wm.loja || null;
   }
 
