@@ -1,6 +1,7 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { requireIntegrationKey } from "../_shared/config.ts";
+import { CLAUDE_SONNET } from "../_shared/claude-json.ts";
 import { uazapiTargetAllowed } from "../_shared/wa-policy.ts";
 
 const corsHeaders = {
@@ -285,8 +286,9 @@ IMPORTANTE: Use a data de hoje (${dateStr}) como referência para "hoje", "amanh
       "anthropic-version": "2023-06-01",
     },
     body: JSON.stringify({
-      model: "claude-sonnet-4-20250514",
-      max_tokens: 2048,
+      model: CLAUDE_SONNET,
+      max_tokens: 8000, // inclui o raciocínio do modelo, não só o JSON da resposta
+      output_config: { effort: "low" },
       system: systemPrompt,
       messages: [
         {
@@ -303,7 +305,10 @@ IMPORTANTE: Use a data de hoje (${dateStr}) como referência para "hoje", "amanh
   }
 
   const data = await response.json();
-  const content = data.content[0]?.text || "";
+  if (data.stop_reason === "refusal") throw new Error("A IA recusou esse pedido");
+  // lê só os blocos de texto (a resposta pode começar com blocos "thinking")
+  const content = (Array.isArray(data.content) ? data.content : [])
+    .filter((b: any) => b?.type === "text").map((b: any) => b.text || "").join("");
 
   const jsonMatch = content.match(/\{[\s\S]*\}/);
   if (jsonMatch) {
