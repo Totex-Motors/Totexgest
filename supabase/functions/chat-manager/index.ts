@@ -1704,6 +1704,13 @@ Não peça confirmação adicional.${outlineBlock}`;
                   break;
                 }
                 
+                // O modelo pode escrever uma frase antes de chamar a ferramenta: separa do texto da
+                // próxima rodada, senão os dois saem grudados na tela ("...03:00.## Leads criados")
+                if (result.fullText.trim()) {
+                  fullReply += '\n\n';
+                  send({ type: 'response.output_text.delta', delta: '\n\n' });
+                }
+
                 // Executar tools e continuar o loop
                 toolsGuards++;
                 send({ type: 'status', message: `consultando banco de dados... (${toolsGuards}/${MAX_TOOL_ROUNDS})` });
