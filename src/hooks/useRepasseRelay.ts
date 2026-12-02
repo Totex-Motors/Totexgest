@@ -10,6 +10,16 @@ import { callUazapi } from "@/lib/uazapiProxy";
 
 export type RepasseVoice = "equilibrado" | "vendedor" | "consultor" | "descolado";
 
+/** Uma faixa de margem: vale até o preço `ate` (inclusive); `ate: null` = "acima disso". */
+export interface RepasseMarginTier { ate: number | null; margem: number }
+
+/** Faixas padrão (02/12/2026): até R$ 120 mil → R$ 5 mil; até R$ 200 mil → R$ 8 mil; acima → R$ 10 mil. */
+export const DEFAULT_MARGIN_TIERS: RepasseMarginTier[] = [
+  { ate: 120000, margem: 5000 },
+  { ate: 200000, margem: 8000 },
+  { ate: null, margem: 10000 },
+];
+
 export interface RepasseConfig {
   id: string;
   /** Código do grupo de repasse (R1, R2…), gerado no banco. Vai na "Ref." de cada post. */
@@ -20,6 +30,8 @@ export interface RepasseConfig {
   source_group_jid: string;
   target_group_jid: string;
   margin: number;
+  /** Margem por faixa do preço anunciado no grupo de origem. Sem faixas, vale a `margin` fixa. */
+  margin_tiers: RepasseMarginTier[] | null;
   voice: RepasseVoice;
   signature: string;
   model: string;
@@ -128,6 +140,7 @@ export function useSaveRepasseConfig() {
         source_group_name: cfg.source_group_name ?? null,
         target_group_jid: cfg.target_group_jid,
         margin: cfg.margin ?? 5000,
+        margin_tiers: cfg.margin_tiers ?? null,
         voice: cfg.voice ?? "equilibrado",
         signature: (cfg.signature ?? "TOTEX Motors").trim() || "TOTEX Motors",
         min_source_price: cfg.min_source_price ?? null,

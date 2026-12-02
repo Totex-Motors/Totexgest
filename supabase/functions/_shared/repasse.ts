@@ -59,6 +59,8 @@ interface RelayConfig {
   source_group_jid: string;
   target_group_jid: string;
   margin: number;
+  /** Margem por faixa do preço anunciado no grupo de origem. Sem faixas, vale a `margin` fixa. */
+  margin_tiers?: MarginTier[] | null;
   voice: string;
   signature: string;
   model: string;
@@ -78,9 +80,31 @@ interface TransformResult {
 
 interface Rendered {
   orig: number | null;
+  /** Margem aplicada neste carro (a da faixa do preço de origem). */
+  margin: number;
   final: number | null;
   abaixoFinal: number | null;
   post: string;
+}
+
+/** Uma faixa de margem: vale até o preço `ate` (inclusive); `ate: null` = "acima disso". */
+export interface MarginTier { ate: number | null; margem: number }
+
+/**
+ * Margem do carro pelo preço anunciado no grupo de origem.
+ * Ex. (02/12/2026): até R$ 120 mil → R$ 5 mil; até R$ 200 mil → R$ 8 mil; acima → R$ 10 mil.
+ * Sem faixas cadastradas, ou sem preço no anúncio, vale a margem fixa do grupo.
+ */
+export function marginFor(config: { margin: number; margin_tiers?: MarginTier[] | null }, precoOrigem: number | null): number {
+  const fixa = Number(config.margin || 0);
+  const tiers = (Array.isArray(config.margin_tiers) ? config.margin_tiers : [])
+    .map((t) => ({ ate: t?.ate == null ? null : Number(t.ate), margem: Number(t?.margem) }))
+    .filter((t) => Number.isFinite(t.margem) && t.margem >= 0 && (t.ate === null || (Number.isFinite(t.ate) && t.ate > 0)))
+    .sort((a, b) => (a.ate ?? Infinity) - (b.ate ?? Infinity));
+  if (!tiers.length || precoOrigem == null || !(precoOrigem > 0)) return fixa;
+  const faixa = tiers.find((t) => t.ate === null || precoOrigem <= t.ate);
+  // preço acima da última faixa com teto e sem faixa "acima disso": usa a última
+  return (faixa ?? tiers[tiers.length - 1]).margem;
 }
 
 const brl = (n: number) =>
@@ -205,7 +229,7 @@ export async function previewRepasse(
   return {
     modelo: t.modelo,
     precoOriginal: r.orig,
-    margem: Number(config.margin || 0),
+    margem: r.margin,
     precoFinal: r.final,
     abaixoFinal: r.abaixoFinal,
     post: withRef(r.post, repasseRef(config.code)),
@@ -321,7 +345,7 @@ async function relayOne(sb: Sb, config: RelayConfig, input: RelayInput): Promise
     status: "posted",
     modelo: t.modelo,
     preco_original: r.orig,
-    margem: Number(config.margin || 0),
+    margem: r.margin,
     preco_final: r.final,
     post_text: r.post,
     ref_code: ref,
@@ -342,8 +366,8 @@ async function relayOne(sb: Sb, config: RelayConfig, input: RelayInput): Promise
 
 // Aplica a margem e recalcula o "abaixo da FIPE"; substitui os tokens.
 function render(config: RelayConfig, t: TransformResult): Rendered {
-  const margin = Number(config.margin || 0);
   const orig = typeof t.precoOriginal === "number" && t.precoOriginal > 0 ? t.precoOriginal : null;
+  const margin = marginFor(config, orig);
   const final = orig != null ? orig + margin : null;
 
   // "abaixo da FIPE": usa o número citado − margem; senão FIPE − preço final.
@@ -360,7 +384,7 @@ function render(config: RelayConfig, t: TransformResult): Rendered {
   // Limpa sobras se o token de abaixo ficou vazio (ex: "R$  ABAIXO" → some a linha)
   post = post.replace(/^.*\bABAIXO DA (FIPE|TABELA)\b.*$\n?/im, (line) =>
     /R\$\s*\d/.test(line) ? line : "");
-  return { orig, final, abaixoFinal, post: post.trim() };
+  return { orig, margin, final, abaixoFinal, post: post.trim() };
 }
 
 /** Foto sem legenda do mesmo grupo (e da mesma pessoa, quando dá pra saber) nos últimos minutos. */
