@@ -6,6 +6,42 @@ const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type"
 };
+
+// ───────────── Modelo do chat (Anthropic) ─────────────
+// O Sonnet 4.5 saiu do ar na API em 30/11/2026; o chat roda no Sonnet 5.5. O que muda no 5.5:
+//  - o raciocínio ("thinking") vem ligado e conta dentro do max_tokens → max_tokens maior, e a
+//    profundidade é controlada por output_config.effort (não dá mais pra desligar com "disabled");
+//  - a resposta pode começar com blocos "thinking": o texto é lido pelo TIPO do bloco, nunca pela
+//    posição. Esses blocos não voltam no histórico (o loop remonta o turno só com os tool_use);
+//  - o modelo pode recusar um pedido (stop_reason "refusal") — é uma resposta, não um erro HTTP.
+const CHAT_MODEL = "claude-sonnet-5-5";
+const CHAT_EFFORT = "medium"; // low | medium | high — "medium": conversa que encadeia várias consultas ao banco
+const CHAT_MAX_TOKENS = 16000;
+// Se o 5.5 recusar por política de segurança, a própria API refaz o pedido no modelo de reserva.
+const FALLBACK_BETA = "server-side-fallback-2026-07-01";
+let fallbackAceito = true; // vira false se a API rejeitar o parâmetro (aí o chat segue sem reserva)
+const REFUSAL_MSG = "Não consigo ajudar com esse pedido. Tente reformular a pergunta.";
+
+async function anthropicMessages(apiKey: string, payload: Record<string, unknown>): Promise<Response> {
+  const enviar = (comReserva: boolean) => fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: {
+      "x-api-key": apiKey,
+      "Content-Type": "application/json",
+      "anthropic-version": "2023-06-01",
+      ...(comReserva ? { "anthropic-beta": FALLBACK_BETA } : {}),
+    },
+    body: JSON.stringify(comReserva ? { ...payload, fallbacks: "default" } : payload),
+  });
+  if (!fallbackAceito) return enviar(false);
+  const resp = await enviar(true);
+  if (resp.status !== 400) return resp;
+  const txt = await resp.clone().text().catch(() => "");
+  if (!/fallback|anthropic-beta/i.test(txt)) return resp;
+  console.warn("[chat-manager] API não aceitou o modelo de reserva — seguindo sem ele:", txt.slice(0, 200));
+  fallbackAceito = false;
+  return enviar(false);
+}
 serve(async (req)=>{
   if (req.method === "OPTIONS") {
     return new Response("ok", {
@@ -990,8 +1026,9 @@ Não peça confirmação adicional.${outlineBlock}`;
       ];
 
       const payload: any = {
-        model: "claude-sonnet-4-5-20250929",
-        max_tokens: 3000,
+        model: CHAT_MODEL,
+        max_tokens: CHAT_MAX_TOKENS, // inclui o raciocínio do modelo, não só o texto da resposta
+        output_config: { effort: CHAT_EFFORT },
         system: systemBlocks, // Array para prompt caching
         messages: prunedMsgs
       };
@@ -1001,16 +1038,7 @@ Não peça confirmação adicional.${outlineBlock}`;
       let attempt = 0;
       while (attempt < 3) {
         attempt++;
-        const resp = await fetch("https://api.anthropic.com/v1/messages", {
-          method: "POST",
-          headers: {
-            "x-api-key": apiKey,
-            "Content-Type": "application/json",
-            "anthropic-version": "2023-06-01",
-            "anthropic-beta": "prompt-caching-2024-07-31" // Habilita prompt caching
-          },
-          body: JSON.stringify(payload)
-        });
+        const resp = await anthropicMessages(apiKey, payload);
         if (resp.ok) {
           const jsonResp = await resp.json();
           console.log("Resposta do Claude:", JSON.stringify(jsonResp).slice(0, 500));
@@ -1071,24 +1099,16 @@ Não peça confirmação adicional.${outlineBlock}`;
       ];
 
       const payload = {
-        model: "claude-sonnet-4-5-20250929",
-        max_tokens: 4000,
+        model: CHAT_MODEL,
+        max_tokens: CHAT_MAX_TOKENS, // inclui o raciocínio do modelo, não só o texto da resposta
+        output_config: { effort: CHAT_EFFORT },
         system: systemBlocks, // Array para prompt caching
         messages: prunedMsgs,
         tools,
         stream: true // STREAMING REAL
       };
 
-      const resp = await fetch("https://api.anthropic.com/v1/messages", {
-        method: "POST",
-        headers: {
-          "x-api-key": apiKey,
-          "Content-Type": "application/json",
-          "anthropic-version": "2023-06-01",
-          "anthropic-beta": "prompt-caching-2024-07-31" // Habilita prompt caching
-        },
-        body: JSON.stringify(payload)
-      });
+      const resp = await anthropicMessages(apiKey, payload);
 
       if (!resp.ok || !resp.body) {
         const txt = await resp.text().catch(() => '');
@@ -1667,6 +1687,16 @@ Não peça confirmação adicional.${outlineBlock}`;
                 );
                 
                 fullReply += result.fullText;
+
+                // O modelo recusou o pedido (política de segurança): é uma resposta, não um erro
+                if (result.stopReason === 'refusal') {
+                  console.warn('[streaming-real] modelo recusou o pedido');
+                  if (!fullReply.trim()) {
+                    fullReply = REFUSAL_MSG;
+                    send({ type: 'response.output_text.delta', delta: REFUSAL_MSG });
+                  }
+                  break;
+                }
                 
                 // Se não há tools para executar, terminamos
                 if (result.stopReason !== 'tool_use' || pendingToolUses.length === 0) {
@@ -1674,6 +1704,13 @@ Não peça confirmação adicional.${outlineBlock}`;
                   break;
                 }
                 
+                // O modelo pode escrever uma frase antes de chamar a ferramenta: separa do texto da
+                // próxima rodada, senão os dois saem grudados na tela ("...03:00.## Leads criados")
+                if (result.fullText.trim()) {
+                  fullReply += '\n\n';
+                  send({ type: 'response.output_text.delta', delta: '\n\n' });
+                }
+
                 // Executar tools e continuar o loop
                 toolsGuards++;
                 send({ type: 'status', message: `consultando banco de dados... (${toolsGuards}/${MAX_TOOL_ROUNDS})` });
@@ -2870,11 +2907,16 @@ Não peça confirmação adicional.${outlineBlock}`;
 
         // agregar texto
         fullReply += extractAssistantText(step);
+        // O modelo recusou o pedido (política de segurança): é uma resposta, não um erro
+        if (step.stop_reason === 'refusal') {
+          if (!fullReply.trim()) fullReply = REFUSAL_MSG;
+          break;
+        }
         if (step.stop_reason === 'max_tokens' && continueGuards < 4) {
           continueGuards++;
-          // Extrair só texto antes de adicionar ao histórico
+          // Extrair só texto antes de adicionar ao histórico (turno de texto vazio é rejeitado pela API)
           const textOnly = extractAssistantText(step);
-          workingConversation.push({ role: 'assistant', content: textOnly });
+          if (textOnly.trim()) workingConversation.push({ role: 'assistant', content: textOnly });
           workingConversation.push({ role: 'user', content: 'continue' });
           step = await callClaude(workingConversation, systemPromptToUse);
           continue;

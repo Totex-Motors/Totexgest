@@ -18,7 +18,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { getCaller, deny } from "../_shared/auth.ts";
 import { getIntegrationKey } from "../_shared/config.ts";
-import { askClaudeJson } from "../_shared/claude-json.ts";
+import { askClaudeJson, CLAUDE_SONNET, modeloVigente } from "../_shared/claude-json.ts";
 import { buildVehicleHtml, cambioPt, combPt, brl0, type PageContent, type PageFipe, type PageSim, type PageVehicle } from "../_shared/vehicle-page-html.ts";
 import { DEFAULT_VOICE_REPLY, prepareTextForSpeech, synthesizeSpeech, type VoiceReplyConfig } from "../_shared/tts.ts";
 
@@ -29,7 +29,7 @@ const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const FN_URL = `${SUPABASE_URL}/functions/v1/vehicle-page`;
 const DEFAULT_MARKET = "https://totexmotors.com";
 const DEFAULT_PAGE_BASE = "https://totexgest.vercel.app/c";
-const DEFAULT_MODEL = "claude-sonnet-4-5-20250929";
+const DEFAULT_MODEL = CLAUDE_SONNET;
 
 const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-internal-token" };
 const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { ...cors, "Content-Type": "application/json" } });
@@ -123,7 +123,7 @@ async function simulacaoDoCarro(sb: any, tenantId: string, v: PageVehicle, entra
 
 // ───────────── IA (autoconsultor) ─────────────
 async function conteudoIA(sb: any, tenantId: string, v: PageVehicle, fipe: PageFipe | null, sim: PageSim | null): Promise<{ content: PageContent | null; model: string }> {
-  const model = (await getIntegrationKey(sb, "VEHICLE_PAGE_MODEL")) || DEFAULT_MODEL;
+  const model = modeloVigente((await getIntegrationKey(sb, "VEHICLE_PAGE_MODEL")) || DEFAULT_MODEL);
   const system = `Você é o AUTOCONSULTOR da loja: um consultor de carros honesto, direto e simpático, escrevendo a página de um carro usado à venda, em português do Brasil, pra uma pessoa comum (sem jargão).
 REGRAS INVIOLÁVEIS:
 - Sobre ESTE exemplar, use SÓ os dados fornecidos (ano, km, cor, câmbio, combustível, descrição da loja). NÃO invente revisões, dono único, laudo, pneus, garantia ou qualquer detalhe que não esteja nos dados.
@@ -153,7 +153,8 @@ Gere o JSON:
  "cta": "chamada final curta (até 60 chars) convidando pro WhatsApp/visita",
  "seo": {"title": "até 60 chars", "description": "até 155 chars"}
 }`;
-  const content = await askClaudeJson(sb, tenantId, system, user, { model, maxTokens: 3500, tag: "vehicle-page" });
+  // maxTokens inclui o raciocínio do modelo (Sonnet 5.5), não só o JSON da página
+  const content = await askClaudeJson(sb, tenantId, system, user, { model, maxTokens: 10000, effort: "low", tag: "vehicle-page" });
   return { content: (content as PageContent) || null, model };
 }
 

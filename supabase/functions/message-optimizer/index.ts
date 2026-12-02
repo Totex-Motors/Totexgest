@@ -17,7 +17,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "jsr:@supabase/supabase-js@2";
 import { getCaller, deny } from "../_shared/auth.ts";
 import { getIntegrationKey } from "../_shared/config.ts";
-import { askClaudeJson } from "../_shared/claude-json.ts";
+import { askClaudeJson, CLAUDE_SONNET, modeloVigente } from "../_shared/claude-json.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL")!;
 const SERVICE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
@@ -65,7 +65,7 @@ async function coletar(sb: any, tenantId: string, days: number) {
 }
 
 async function analisar(sb: any, tenantId: string, dados: any, days: number) {
-  const model = (await getIntegrationKey(sb, "OPTIMIZER_MODEL")) || "claude-sonnet-4-5-20250929";
+  const model = modeloVigente((await getIntegrationKey(sb, "OPTIMIZER_MODEL")) || CLAUDE_SONNET);
   // regras extras editáveis sem deploy (config OPTIMIZER_REGRAS_EXTRA, uma por linha)
   const extraRules = String((await getIntegrationKey(sb, "OPTIMIZER_REGRAS_EXTRA")) || "").trim().split("\n").filter(Boolean).map((r) => `- ${r.trim()}`).join("\n");
   const system = `Você é o OTIMIZADOR DE CONVERSAS de uma loja de carros (Totex Motors). Recebe métricas do WhatsApp oficial (número da loja) e amostras de mensagens, e devolve um diagnóstico honesto e propostas TESTÁVEIS pra aumentar a taxa de resposta e a continuidade da conversa.
@@ -103,7 +103,8 @@ Devolva JSON compacto (sem markdown, sem texto fora do JSON):
  "prompt_sugestoes": ["ajuste curto no prompt do agente de texto, se os dados mostrarem problema nas respostas"],
  "proximo_passo": "1 frase"
 }`;
-  const out = await askClaudeJson(sb, tenantId, system, user, { model, maxTokens: 6000, tag: "optimizer" });
+  // maxTokens inclui o raciocínio do modelo (Sonnet 5.5), não só o JSON da resposta
+  const out = await askClaudeJson(sb, tenantId, system, user, { model, maxTokens: 16000, effort: "medium", tag: "optimizer" });
   if (!out) console.warn("[message-optimizer] IA sem JSON válido (modelo", model, ")");
   return { report: out, model };
 }

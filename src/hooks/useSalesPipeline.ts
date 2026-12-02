@@ -95,7 +95,9 @@ export const usePipelineDeals = (salesRepId?: string, pipelineId?: string, webin
         .not('pipeline_stage_id', 'is', null)
         // Ordena por mais recente (não por preço): com teto, o critério define
         // QUAIS deals sobrevivem — recência não some cards de menor valor do board.
-        .order('created_at', { ascending: false });
+        .order('created_at', { ascending: false })
+        // desempate estável: a busca é paginada e muitos cards importados têm o mesmo horário
+        .order('id', { ascending: false });
 
       if (pipelineId) {
         dealsQuery = dealsQuery.eq('pipeline_id', pipelineId);
@@ -120,8 +122,18 @@ export const usePipelineDeals = (salesRepId?: string, pipelineId?: string, webin
         dealsQuery = dealsQuery.in('id', dealIdsFiltered);
       }
 
-      const { data: dealsRaw, error: dealsError } = await dealsQuery.limit(5000);
-      if (dealsError) throw dealsError;
+      // O servidor devolve no máximo 1000 linhas por pedido, mesmo pedindo mais. Sem paginar, um
+      // funil com mais de 1000 cards mostrava só os mais novos e as outras etapas apareciam vazias
+      // (02/12/2026: 1.487 cards importados esconderam "Abriu", "Clicou / respondeu" e "Nina em contato").
+      const PAGE_SIZE = 1000;
+      const MAX_DEALS = 5000;
+      const dealsRaw: any[] = [];
+      for (let from = 0; from < MAX_DEALS; from += PAGE_SIZE) {
+        const { data: page, error: dealsError } = await dealsQuery.range(from, from + PAGE_SIZE - 1);
+        if (dealsError) throw dealsError;
+        dealsRaw.push(...(page || []));
+        if (!page || page.length < PAGE_SIZE) break;
+      }
       const deals = excludedPipelineIds.size > 0
         ? (dealsRaw || []).filter((d: any) => !excludedPipelineIds.has(d.pipeline_id))
         : dealsRaw;
@@ -138,10 +150,13 @@ export const usePipelineDeals = (salesRepId?: string, pipelineId?: string, webin
       }>();
       if (deals && deals.length > 0) {
         const allDealIds = deals.map((d: any) => d.id);
-        const { data: enrollments } = await supabase
+        // em lotes: com milhares de cards, todos os ids num pedido só estouram o tamanho da URL
+        const enrollmentChunks: string[][] = [];
+        for (let i = 0; i < allDealIds.length; i += 150) enrollmentChunks.push(allDealIds.slice(i, i + 150));
+        const enrollments = (await Promise.all(enrollmentChunks.map((ids) => supabase
           .from('lead_webinar_enrollments')
           .select('deal_id, lead_id, webinar_config_id, webinar_config:webinar_config!lead_webinar_enrollments_webinar_config_id_fkey(id, title, event_date)')
-          .in('deal_id', allDealIds);
+          .in('deal_id', ids)))).flatMap((r) => r.data || []);
 
         // Buscar atendencia em event_registrations via webinar_config_id (FK direta, sem match por nome)
         const enrollmentLeadIds = [...new Set((enrollments || []).map((e: any) => e.lead_id).filter(Boolean))];
