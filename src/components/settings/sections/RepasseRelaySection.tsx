@@ -14,7 +14,8 @@ import {
   useRepasseConfigs, useUazapiInstances, useUazapiGroups,
   useSaveRepasseConfig, useDeleteRepasseConfig, useRepasseLog, usePreviewRepasse,
   useResolveGroupLink, useJoinGroupByLink, useGroupInviteLink,
-  type RepasseConfig, type RepasseVoice, type RepasseLogRow,
+  DEFAULT_MARGIN_TIERS,
+  type RepasseConfig, type RepasseVoice, type RepasseLogRow, type RepasseMarginTier,
 } from "@/hooks/useRepasseRelay";
 
 /**
@@ -47,22 +48,27 @@ type FormState = {
   source_group_jid: string;
   target_group_jid: string;
   margin: number;
+  /** Margem por faixa do preço anunciado no grupo de repasse (a última faixa é "acima disso"). */
+  margin_tiers: RepasseMarginTier[];
   voice: RepasseVoice;
   signature: string;
   post_without_price: boolean;
   active: boolean;
 };
 
+const cloneTiers = (t?: RepasseMarginTier[] | null): RepasseMarginTier[] =>
+  (t && t.length ? t : DEFAULT_MARGIN_TIERS).map((x) => ({ ate: x.ate, margem: x.margem }));
+
 const EMPTY: FormState = {
   instance_id: "", source_group_jid: "", target_group_jid: "",
-  margin: 5000, voice: "equilibrado", signature: "TOTEX Motors",
+  margin: 5000, margin_tiers: cloneTiers(), voice: "equilibrado", signature: "TOTEX Motors",
   post_without_price: false, active: true,
 };
 
 const fromConfig = (c: RepasseConfig): FormState => ({
   id: c.id, instance_id: c.instance_id,
   source_group_jid: c.source_group_jid, target_group_jid: c.target_group_jid,
-  margin: Number(c.margin) || 5000, voice: c.voice, signature: c.signature,
+  margin: Number(c.margin) || 5000, margin_tiers: cloneTiers(c.margin_tiers), voice: c.voice, signature: c.signature,
   post_without_price: c.post_without_price, active: c.active,
 });
 
@@ -98,6 +104,7 @@ export function RepasseRelaySection() {
       instance_id: base?.instance_id ?? "",
       target_group_jid: base?.target_group_jid ?? "",
       margin: base ? Number(base.margin) || 5000 : EMPTY.margin,
+      margin_tiers: cloneTiers(base?.margin_tiers),
       voice: base?.voice ?? EMPTY.voice,
       signature: base?.signature ?? EMPTY.signature,
     });
@@ -116,6 +123,9 @@ export function RepasseRelaySection() {
     }
     return Array.from(map, ([jid, name]) => ({ jid, name }));
   }, [groups, form.source_group_jid, form.target_group_jid]);
+
+  const setTier = (i: number, patch: Partial<RepasseMarginTier>) =>
+    setForm((f) => ({ ...f, margin_tiers: f.margin_tiers.map((t, k) => (k === i ? { ...t, ...patch } : t)) }));
 
   const canSave = form.instance_id && form.source_group_jid && form.target_group_jid
     && form.source_group_jid !== form.target_group_jid;
@@ -151,6 +161,8 @@ export function RepasseRelaySection() {
     try {
       const id = await save.mutateAsync({
         ...form,
+        // a margem fixa antiga acompanha a primeira faixa (vale quando o anúncio vem sem preço)
+        margin: form.margin_tiers[0]?.margem || form.margin,
         source_group_name: groupName(form.source_group_jid, selected?.source_group_name ?? null),
       });
       setSelectedId(id);
@@ -300,14 +312,36 @@ export function RepasseRelaySection() {
 
           <div className="grid sm:grid-cols-2 gap-3">
             <div className="space-y-1.5">
-              <Label>Sua margem</Label>
-              <Input
-                inputMode="numeric"
-                value={form.margin ? form.margin.toLocaleString("pt-BR") : ""}
-                onChange={(e) => setForm({ ...form, margin: onlyDigits(e.target.value) })}
-                placeholder="5.000"
-              />
-              <p className="text-xs text-muted-foreground">Somada ao preço do anúncio. O "abaixo da FIPE" é recalculado sozinho.</p>
+              <Label>Sua margem por faixa de preço</Label>
+              <div className="space-y-1.5">
+                {form.margin_tiers.map((t, i) => (
+                  <div key={i} className="flex items-center gap-2 text-sm">
+                    {t.ate === null ? (
+                      <span className="w-36 shrink-0 text-muted-foreground">Acima disso</span>
+                    ) : (
+                      <div className="w-36 shrink-0 flex items-center gap-1.5">
+                        <span className="text-muted-foreground">Até</span>
+                        <Input
+                          inputMode="numeric"
+                          className="h-8"
+                          value={t.ate ? t.ate.toLocaleString("pt-BR") : ""}
+                          onChange={(e) => setTier(i, { ate: onlyDigits(e.target.value) })}
+                          aria-label={`Preço máximo da faixa ${i + 1}`}
+                        />
+                      </div>
+                    )}
+                    <ArrowRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+                    <Input
+                      inputMode="numeric"
+                      className="h-8"
+                      value={t.margem ? t.margem.toLocaleString("pt-BR") : ""}
+                      onChange={(e) => setTier(i, { margem: onlyDigits(e.target.value) })}
+                      aria-label={`Margem da faixa ${i + 1}`}
+                    />
+                  </div>
+                ))}
+              </div>
+              <p className="text-xs text-muted-foreground">A faixa é a do preço anunciado no grupo de repasse. A margem é somada a esse preço e o "abaixo da FIPE" é recalculado sozinho.</p>
             </div>
             <div className="space-y-1.5">
               <Label>Tom do post</Label>
