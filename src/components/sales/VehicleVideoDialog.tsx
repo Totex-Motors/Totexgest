@@ -32,8 +32,16 @@ async function call<T = any>(fn: string, body: Record<string, unknown>): Promise
   return data as T;
 }
 
-function loadImage(url: string): Promise<HTMLImageElement> {
+function loadImageOnce(url: string): Promise<HTMLImageElement> {
   return new Promise((res, rej) => { const i = new Image(); i.crossOrigin = "anonymous"; i.onload = () => res(i); i.onerror = () => rej(new Error("foto não carregou")); i.src = url; });
+}
+
+// O servidor das fotos (Autoconf) não libera o uso da imagem no canvas de outro site (sem CORS):
+// se a carga direta falhar, a foto vem pela nossa função, que devolve a mesma imagem com CORS.
+const FOTO_PROXY = `${import.meta.env.VITE_SUPABASE_URL}/functions/v1/vehicle-page/foto?u=`;
+async function loadImage(url: string): Promise<HTMLImageElement> {
+  try { return await loadImageOnce(url); }
+  catch { return await loadImageOnce(FOTO_PROXY + encodeURIComponent(url)); }
 }
 
 /** desenha a foto cobrindo o quadro com zoom/pan (Ken Burns) */
@@ -87,9 +95,10 @@ export function VehicleVideoDialog({ page, tenantId, open, onOpenChange, onSaved
   async function gerarNarracao() {
     setGerandoNarracao(true);
     try {
-      const r = await call<{ url: string; texto: string }>("vehicle-page", { action: "narracao", id: page.id, ...tenantArg });
+      const r = await call<{ url: string; texto: string; aviso?: string | null }>("vehicle-page", { action: "narracao", id: page.id, ...tenantArg });
       setNarracaoUrl(r.url); setNarracaoTexto(r.texto);
-      toast.success("Narração pronta");
+      if (r.aviso) toast.warning("Narração pronta, mas com a voz padrão", { description: r.aviso });
+      else toast.success("Narração pronta");
     } catch (e) { toast.error("Narração", { description: (e as Error).message }); setNarrar(false); }
     finally { setGerandoNarracao(false); }
   }
@@ -102,7 +111,10 @@ export function VehicleVideoDialog({ page, tenantId, open, onOpenChange, onSaved
     try {
       const fotos = page.fotos.slice(0, 6);
       if (!fotos.length) throw new Error("A página não tem fotos.");
-      const imgs = await Promise.all(fotos.map(loadImage));
+      // uma foto que falha não derruba o vídeo: grava com as que carregaram
+      const carregadas = await Promise.allSettled(fotos.map(loadImage));
+      const imgs = carregadas.filter((r): r is PromiseFulfilledResult<HTMLImageElement> => r.status === "fulfilled").map((r) => r.value);
+      if (!imgs.length) throw new Error("Nenhuma foto do carro carregou. Tente de novo em instantes.");
       const ctx = canvas.getContext("2d")!;
 
       // áudio: narração (se tiver) misturada numa trilha do MediaRecorder
