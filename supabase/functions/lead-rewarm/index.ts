@@ -109,6 +109,12 @@ async function registrarAberturaNaSessao(sb: any, phone: string, texto: string):
 }
 
 async function abrir(sb: any, lead: { lead_id: string; phone: string; name: string | null; janela_aberta: boolean }, momento: Momento) {
+  // Dono com intermediação em contrato ou já formalizada: o carro dele já está com a loja. Abrir com
+  // "já tenho uma referência de valor pro seu carro" confunde o cliente (Luiz Antonio, RAV4, 27/11 e 03/12).
+  const { data: inter } = await sb.from("intermediations").select("code, status").eq("owner_lead_id", lead.lead_id)
+    .in("status", ["contracting", "active", "paused", "docs_pending", "completed"]).limit(1).maybeSingle();
+  if (inter) return { skipped: await pular(sb, lead.lead_id, `intermediação ${inter.code} (${inter.status}): carro já está com a loja`) };
+
   const brief = await buildLeadBrief(sb, lead.lead_id).catch(() => null);
   // nome só se for nome mesmo: perfil "😎" virou "Oi, 😎!" na 1ª rodada (14/10)
   const nomeBruto = String(brief?.primeiro_nome || "").trim();
