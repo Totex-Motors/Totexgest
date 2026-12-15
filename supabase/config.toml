@@ -286,3 +286,8 @@ verify_jwt = false
 # Otimizador de conversas: cron diário (x-internal-token) + tela (usuário logado).
 [functions.message-optimizer]
 verify_jwt = false
+
+# encomendas: recheck de hora em hora dos pedidos abertos (cron pg_cron; a ação manual
+# "run" valida o acesso do usuário internamente)
+[functions.encomendas-recheck]
+verify_jwt = false

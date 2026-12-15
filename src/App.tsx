@@ -140,6 +140,7 @@ import SalesCampaignDetail from "./pages/SalesCampaignDetail";
 
 // Inteligência de Demanda (dashboards de comportamento do consumidor)
 const DemandIntelligence = React.lazy(() => import("./pages/DemandIntelligence"));
+const CustomerRequests = React.lazy(() => import("./pages/CustomerRequests"));
 
 // Lead Ads Meta + Canais de Entrada + Importação (portados do template v3)
 const MetaLeadAds = React.lazy(() => import("./pages/MetaLeadAds"));
@@ -397,6 +398,7 @@ const AppRoutes = () => {
       <Route path="/comercial/marketplace" element={<ProtectedRoute><MarketplaceLeads /></ProtectedRoute>} />
       <Route path="/comercial/totem" element={<ProtectedRoute><TotemLeads /></ProtectedRoute>} />
       <Route path="/comercial/inteligencia" element={<ProtectedRoute><React.Suspense fallback={<div />}><DemandIntelligence /></React.Suspense></ProtectedRoute>} />
+      <Route path="/comercial/pedidos" element={<ProtectedRoute><React.Suspense fallback={<div />}><CustomerRequests /></React.Suspense></ProtectedRoute>} />
       <Route path="/comercial/agente-ia" element={<Navigate to="/configuracoes?s=agente-ia" replace />} />
 
       {/* Gestão básica (tarefas, calendário, reuniões) */}

@@ -39,6 +39,7 @@ import {
   GraduationCap,
   Sparkles,
   Store,
+  PackageSearch,
 } from "lucide-react";
 import { NavLink, useLocation } from "react-router-dom";
 import { useNotificationContext } from "@/hooks/useNotifications";
@@ -113,6 +114,7 @@ const sections: NavSection[] = [
       { title: "Dashboard", url: "/comercial", icon: LayoutDashboard },
       { title: "Pipeline", url: "/comercial/pipeline", icon: Kanban },
       { title: "Leads", url: "/comercial/leads", icon: User2 },
+      { title: "Pedidos de clientes", url: "/comercial/pedidos", icon: PackageSearch },
       { title: "Treinamento", url: "/comercial/treinamento", icon: GraduationCap, commercialOnly: true },
       { title: "Páginas de carro", url: "/comercial/paginas", icon: Sparkles },
       { title: "Vendedores", url: "/comercial/vendedores", icon: Users, adminOnly: true },
