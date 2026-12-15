@@ -227,7 +227,9 @@ Deno.serve(async (req) => {
   }
   const base = await pageBase(sb);
   const market = await marketBase(sb);
-  const pub = (r: any) => ({ id: r.id, vehicle_id: r.marketplace_vehicle_id, slug: r.slug, status: r.status, url: `${base}/${r.slug}`, preview_url: `${FN_URL}/${r.slug}?preview=1`, titulo: r.vehicle?.titulo, preco: r.vehicle?.preco, foto: r.vehicle?.fotos?.[0] || null, fotos: r.vehicle?.fotos || [], views: r.views, clicks: r.clicks, generated_at: r.generated_at, published_at: r.published_at, model: r.model, tem_fipe: !!r.fipe, tem_simulacao: !!r.simulacao, videos: Array.isArray(r.videos) ? r.videos : [],
+  // A prévia abre pelo nosso domínio (rota /c da Vercel), igual à página publicada: o domínio
+  // *.supabase.co devolve HTML como text/plain e o navegador mostrava o código da página.
+  const pub = (r: any) => ({ id: r.id, vehicle_id: r.marketplace_vehicle_id, slug: r.slug, status: r.status, url: `${base}/${r.slug}`, preview_url: `${base}/${r.slug}?preview=1`, titulo: r.vehicle?.titulo, preco: r.vehicle?.preco, foto: r.vehicle?.fotos?.[0] || null, fotos: r.vehicle?.fotos || [], views: r.views, clicks: r.clicks, generated_at: r.generated_at, published_at: r.published_at, model: r.model, tem_fipe: !!r.fipe, tem_simulacao: !!r.simulacao, videos: Array.isArray(r.videos) ? r.videos : [],
     // dados pro vídeo (texto na tela + narração)
     video_dados: r.content ? { headline: r.content.headline, subheadline: r.content.subheadline, pontos: (r.content.pontos_fortes || []).slice(0, 3).map((x: any) => x.titulo), cta: r.content.cta, seo: r.content.seo, ano: r.vehicle?.ano, km: r.vehicle?.km, preco: r.vehicle?.preco, parcela: r.simulacao ? { prazo: r.simulacao.prazo, valor: r.simulacao.parcela } : null, fipe_dif: r.fipe?.diferenca_pct ?? null, loja: r.vehicle?.loja?.nome } : null });
 
