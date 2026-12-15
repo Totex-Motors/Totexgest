@@ -1,11 +1,18 @@
 // ============================================================================
-// ENCOMENDAS — grupo de compra/encomenda (Marco, 11/11/2026)
+// ENCOMENDAS — grupo de compra/encomenda (Marco, 11/11/2026; pedido aberto em 15/12/2026)
 //
 // O TotexCar (instância UAZAPI, admin do grupo) lê cada mensagem do grupo de encomenda.
-// Se for um PEDIDO de carro ("procuro Onix 2020 a 2022 até 70 mil"), a IA extrai marca,
-// modelo, faixa de ano e preço; o sistema busca no marketplace totexmotors.com (API pública)
-// e, se achar carro que bate, RESPONDE NO GRUPO citando o pedido, com o link de cada carro.
-// Sem carro: o pedido fica registrado (status sem_carro) pra fila/relatório de demanda.
+// Se for um PEDIDO de carro ("procuro Onix 2020 a 2022 até 70 mil", "Antônio quer um GWM
+// Tank"), a IA extrai cliente, marca, modelo, faixa de ano e preço; o sistema busca no
+// marketplace totexmotors.com (API pública) e:
+//   - TEM o carro  → responde NO GRUPO citando o pedido, com o link de cada carro;
+//   - NÃO tem      → o pedido fica ABERTO (status sem_carro). Na resposta vão, nesta ordem:
+//       1) carros PARECIDOS do nosso estoque (mesma faixa), pra tentar encaixar o cliente;
+//       2) por último, a opção de REPASSE — só Ref. + preço final (margem pela regra por
+//          faixa do Repasse Relay). Nunca o grupo, quem postou nem o preço de origem; o
+//          vendedor fala com o gestor antes de oferecer.
+// De hora em hora (função encomendas-recheck) os pedidos abertos são repassados contra o
+// estoque e o repasse; quando o carro chega, o aviso sai NO GRUPO citando o pedido.
 //
 // Regras: só posta em GRUPO (guarda uazapiTargetAllowed antes de todo /send); nunca fala
 // em valor de troca/avaliação, taxa de juros nem escassez; a busca é feita no código
@@ -14,6 +21,14 @@
 
 import { getIntegrationKey } from "./config.ts";
 import { uazapiTargetAllowed } from "./wa-policy.ts";
+import {
+  matchRepasse,
+  pickSimilares,
+  titleMatches,
+  type RepasseOferta,
+  type RepassePost,
+  type VeiculoEstoque,
+} from "./encomendas-match.ts";
 
 // deno-lint-ignore no-explicit-any
 type Sb = any;
@@ -22,6 +37,8 @@ const ANTHROPIC_VERSION = "2023-06-01";
 const DEFAULT_BASE = "https://totexmotors.com";
 const MIN_TEXT_LEN = 8;
 const MAX_RESPOSTAS_HORA = 30;
+const RECHECK_LOTE = 40;          // pedidos abertos olhados por grupo a cada rodada
+const RECHECK_MAX_AVISOS = 10;    // avisos postados por grupo a cada rodada
 
 export interface EncomendaInput {
   instanceId: string;
@@ -44,10 +61,17 @@ interface GrupoConfig {
   preco_folga_pct: number;
   max_carros: number;
   model: string | null;
+  usar_repasse?: boolean | null;
+  repasse_dias?: number | null;
+  max_repasse?: number | null;
+  max_similares?: number | null;
+  validade_dias?: number | null;
+  estoque_dealership_id?: string | null;
 }
 
 interface Pedido {
   isPedido: boolean;
+  cliente: string | null;
   marca: string | null;
   modelo: string | null;
   anoMin: number | null;
@@ -68,7 +92,6 @@ interface Carro {
   link: string;
 }
 
-const norm = (s: string) => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
 const normJid = (j: string | null | undefined) => String(j || "").trim().toLowerCase();
 const brl = (n: number) =>
   new Intl.NumberFormat("pt-BR", { style: "currency", currency: "BRL", maximumFractionDigits: 0 }).format(n);
@@ -114,23 +137,142 @@ async function processar(sb: Sb, cfg: GrupoConfig, input: EncomendaInput, text: 
   }
 
   const carros = await buscarMarketplace(sb, cfg, pedido);
-  if (carros.length === 0) {
-    await registrar(sb, cfg, input, text, pedido, { status: "sem_carro", carros: [] });
+
+  // ── Tem o carro: responde com o link (como sempre foi) ──
+  if (carros.length > 0) {
+    if (!(await dentroDoLimite(sb, cfg))) {
+      await registrar(sb, cfg, input, text, pedido, { status: "sem_resposta", carros, erro: "limite de respostas por hora" });
+      return;
+    }
+    const resposta = montarResposta(input.senderName, pedido, carros);
+    await enviarNoGrupo(sb, cfg, resposta, input.messageId, true);
+    await registrar(sb, cfg, input, text, pedido, {
+      status: "respondido", carros, resposta, respondido_at: new Date().toISOString(),
+    });
+    console.log(`[encomendas] respondido: ${pedido.modelo} → ${carros.length} carro(s)`);
     return;
   }
 
-  // Freio: no máximo N respostas por hora no grupo
+  // ── Não tem: pedido fica ABERTO. Estoque parecido primeiro, repasse por último. ──
+  const repasse = await buscarRepasse(sb, cfg, pedido, []).catch((e) => {
+    console.warn("[encomendas] repasse falhou:", (e as Error).message);
+    return [] as RepasseOferta[];
+  });
+  const similares = await buscarSimilares(sb, cfg, pedido, repasse[0]?.preco ?? null).catch((e) => {
+    console.warn("[encomendas] similares falhou:", (e as Error).message);
+    return [] as Carro[];
+  });
+  const validade = Math.max(1, Number(cfg.validade_dias ?? 90));
+  const aberto = {
+    status: "sem_carro",
+    carros: [],
+    similares,
+    repasse_ofertas: repasse,
+    expira_em: new Date(Date.now() + validade * 86_400_000).toISOString(),
+  };
+
+  // Grava ANTES de responder: se o envio falhar, o pedido já está aberto na fila.
+  await registrar(sb, cfg, input, text, pedido, aberto);
+
+  if (!(await dentroDoLimite(sb, cfg))) return;
+  const resposta = montarRespostaAberto(input.senderName, pedido, similares, repasse);
+  try {
+    await enviarNoGrupo(sb, cfg, resposta, input.messageId, similares.length > 0);
+    await registrar(sb, cfg, input, text, pedido, { ...aberto, resposta, respondido_at: new Date().toISOString() });
+  } catch (e) {
+    console.warn("[encomendas] pedido aberto gravado, resposta não saiu:", (e as Error).message);
+    await registrar(sb, cfg, input, text, pedido, { ...aberto, erro: (e as Error).message });
+  }
+  console.log(`[encomendas] aberto: ${pedido.modelo} (${similares.length} parecido(s), ${repasse.length} de repasse)`);
+}
+
+// ─── Recheck: pedidos abertos × estoque e repasse (cron de hora em hora) ─────────────────
+
+export interface RecheckResult { olhados: number; atendidos: number; repasse: number; expirados: number; erros: number }
+
+/** Repassa os pedidos abertos de todos os grupos ativos. Avisa NO GRUPO quando o carro chega. */
+export async function recheckEncomendas(sb: Sb): Promise<RecheckResult> {
+  const out: RecheckResult = { olhados: 0, atendidos: 0, repasse: 0, expirados: 0, erros: 0 };
+  const agora = new Date().toISOString();
+
+  // 1) Vence o que passou da validade (sem mensagem: é só a lista que fecha)
+  const { data: vencidos } = await sb.from("encomenda_pedidos")
+    .update({ status: "expirado" }).eq("status", "sem_carro").lt("expira_em", agora).select("id");
+  out.expirados = (vencidos as unknown[] | null)?.length ?? 0;
+
+  const { data: grupos } = await sb.from("encomenda_grupos").select("*").eq("active", true);
+  for (const cfg of (grupos as GrupoConfig[] | null) ?? []) {
+    const { data: abertos } = await sb.from("encomenda_pedidos")
+      .select("id, source_message_id, member_name, cliente_nome, marca, modelo, ano_min, ano_max, preco_max, cambio, repasse_ofertas")
+      .eq("grupo_id", cfg.id).eq("status", "sem_carro")
+      .order("verificado_at", { ascending: true, nullsFirst: true }).limit(RECHECK_LOTE);
+
+    let avisos = 0;
+    // deno-lint-ignore no-explicit-any
+    for (const row of (abertos as any[] | null) ?? []) {
+      out.olhados++;
+      const pedido: Pedido = {
+        isPedido: true, cliente: row.cliente_nome ?? null, marca: row.marca ?? null, modelo: row.modelo ?? null,
+        anoMin: row.ano_min ?? null, anoMax: row.ano_max ?? null,
+        precoMax: row.preco_max != null ? Number(row.preco_max) : null, cambio: row.cambio ?? null, observacao: null,
+      };
+      const verificado = new Date().toISOString();
+      // pedido registrado pela tela não tem mensagem no grupo pra citar
+      const replyId = String(row.source_message_id || "").startsWith("tela-") ? null : row.source_message_id;
+      try {
+        if (!pedido.modelo) { await sb.from("encomenda_pedidos").update({ verificado_at: verificado }).eq("id", row.id); continue; }
+        const podeAvisar = avisos < RECHECK_MAX_AVISOS && (await dentroDoLimite(sb, cfg));
+
+        // a) chegou no estoque → avisa e fecha o pedido como atendido
+        const carros = await buscarMarketplace(sb, cfg, pedido);
+        if (carros.length > 0) {
+          if (!podeAvisar) continue; // fica aberto, sem marcar verificado: é o primeiro da próxima rodada
+          const resposta = montarAvisoChegou(row.member_name, pedido, carros);
+          await enviarNoGrupo(sb, cfg, resposta, replyId, true);
+          await sb.from("encomenda_pedidos").update({
+            status: "atendido", carros, resposta, avisado_at: verificado, verificado_at: verificado, erro: null,
+          }).eq("id", row.id);
+          avisos++; out.atendidos++;
+          continue;
+        }
+
+        // b) apareceu oferta NOVA de repasse → avisa (uma vez por Ref.) e o pedido segue aberto
+        const jaMostradas: RepasseOferta[] = Array.isArray(row.repasse_ofertas) ? row.repasse_ofertas : [];
+        const novas = await buscarRepasse(sb, cfg, pedido, jaMostradas.map((o) => o.ref));
+        if (novas.length > 0 && podeAvisar) {
+          const resposta = montarAvisoRepasse(row.member_name, pedido, novas);
+          await enviarNoGrupo(sb, cfg, resposta, replyId, false);
+          await sb.from("encomenda_pedidos").update({
+            repasse_ofertas: [...jaMostradas, ...novas].slice(-20), verificado_at: verificado, erro: null,
+          }).eq("id", row.id);
+          avisos++; out.repasse++;
+          continue;
+        }
+        await sb.from("encomenda_pedidos").update({ verificado_at: verificado }).eq("id", row.id);
+      } catch (e) {
+        out.erros++;
+        console.error("[encomendas] recheck falhou:", row.id, (e as Error).message);
+        await sb.from("encomenda_pedidos").update({ verificado_at: verificado, erro: (e as Error).message.slice(0, 300) }).eq("id", row.id);
+      }
+    }
+  }
+  return out;
+}
+
+// ─── Envio (só grupo) e freio ────────────────────────────────────────────────────────────
+
+/** Freio: no máximo N mensagens do TotexCar por hora no grupo (respostas + avisos). */
+async function dentroDoLimite(sb: Sb, cfg: GrupoConfig): Promise<boolean> {
   const umaHora = new Date(Date.now() - 3600_000).toISOString();
-  const { count } = await sb.from("encomenda_pedidos")
-    .select("id", { count: "exact", head: true })
-    .eq("grupo_id", cfg.id).eq("status", "respondido").gte("respondido_at", umaHora);
-  if ((count ?? 0) >= MAX_RESPOSTAS_HORA) {
-    await registrar(sb, cfg, input, text, pedido, { status: "sem_resposta", carros, erro: "limite de respostas por hora" });
-    return;
-  }
+  const conta = async (coluna: "respondido_at" | "avisado_at") => {
+    const { count } = await sb.from("encomenda_pedidos")
+      .select("id", { count: "exact", head: true }).eq("grupo_id", cfg.id).gte(coluna, umaHora);
+    return count ?? 0;
+  };
+  return (await conta("respondido_at")) + (await conta("avisado_at")) < MAX_RESPOSTAS_HORA;
+}
 
-  const resposta = montarResposta(input.senderName, pedido, carros);
-
+async function enviarNoGrupo(sb: Sb, cfg: GrupoConfig, texto: string, replyId: string | null, linkPreview: boolean): Promise<void> {
   const { data: inst } = await sb.from("whatsapp_instances")
     .select("id, api_url, api_key, provider, group_only").eq("id", cfg.instance_id).single();
   const apiUrl = String(inst?.api_url || "").replace(/\/$/, "");
@@ -138,21 +280,16 @@ async function processar(sb: Sb, cfg: GrupoConfig, input: EncomendaInput, text: 
 
   // Regra inviolável: UAZAPI só fala em grupo/canal
   const ok = await uazapiTargetAllowed(
-    sb, { id: inst.id, provider: inst.provider, group_only: inst.group_only }, cfg.group_jid, "encomendas", resposta,
+    sb, { id: inst.id, provider: inst.provider, group_only: inst.group_only }, cfg.group_jid, "encomendas", texto,
   );
   if (!ok) throw new Error("política bloqueou o alvo (não é grupo/canal)");
 
   const res = await fetch(`${apiUrl}/send/text`, {
     method: "POST",
     headers: { "Content-Type": "application/json", token: inst.api_key },
-    body: JSON.stringify({ number: cfg.group_jid, text: resposta, replyid: input.messageId, linkPreview: true }),
+    body: JSON.stringify({ number: cfg.group_jid, text: texto, ...(replyId ? { replyid: replyId } : {}), linkPreview }),
   });
   if (!res.ok) throw new Error(`UAZAPI ${res.status}: ${(await res.text()).slice(0, 200)}`);
-
-  await registrar(sb, cfg, input, text, pedido, {
-    status: "respondido", carros, resposta, respondido_at: new Date().toISOString(),
-  });
-  console.log(`[encomendas] respondido: ${pedido.modelo} → ${carros.length} carro(s)`);
 }
 
 // ─── IA: interpreta o pedido (só extrai; a busca e a resposta são do código) ──────────────
@@ -163,11 +300,13 @@ async function interpretar(apiKey: string, model: string | null, text: string): 
     `Você lê mensagens de um grupo de WhatsApp de COMPRA/ENCOMENDA de carros. Diga se a mensagem é um ` +
     `PEDIDO (alguém procurando um carro pra comprar/encomendar) e extraia os dados.\n` +
     `- Venda/oferta de carro, saudação, conversa, foto sem pedido, resposta a outra pessoa → isPedido=false.\n` +
-    `- marca e modelo como o mercado escreve (ex.: "Chevrolet", "Onix"; "Volkswagen", "T-Cross"). Sem modelo claro → modelo=null.\n` +
+    `- cliente: primeiro nome do CLIENTE FINAL quando a mensagem diz de quem é o pedido ("Antônio quer um Tank" → "Antônio"; ` +
+    `"cliente Maria procura Onix" → "Maria"). Quem escreve pedindo pra si mesmo, ou sem nome → null. Nunca invente.\n` +
+    `- marca e modelo como o mercado escreve (ex.: "Chevrolet", "Onix"; "Volkswagen", "T-Cross"; "tanque" da GWM → "Tank"). Sem modelo claro → modelo=null.\n` +
     `- Ano: "2020" → anoMin=2020, anoMax=2020; "2019 a 2021" → 2019/2021; "2020 pra cima" → anoMin=2020, anoMax=${anoAtual + 1}; sem ano → null.\n` +
     `- precoMax: teto em reais, só dígitos ("até 70 mil" → 70000). Sem teto → null.\n` +
     `- cambio: "automatico" | "manual" | null.\n` +
-    `Responda SOMENTE com JSON: {"isPedido":true|false,"marca":string|null,"modelo":string|null,"anoMin":number|null,"anoMax":number|null,"precoMax":number|null,"cambio":string|null,"observacao":string|null}`;
+    `Responda SOMENTE com JSON: {"isPedido":true|false,"cliente":string|null,"marca":string|null,"modelo":string|null,"anoMin":number|null,"anoMax":number|null,"precoMax":number|null,"cambio":string|null,"observacao":string|null}`;
   const res = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "Content-Type": "application/json", "x-api-key": apiKey, "anthropic-version": ANTHROPIC_VERSION },
@@ -186,10 +325,12 @@ async function interpretar(apiKey: string, model: string | null, text: string): 
   try {
     const p = JSON.parse(raw.slice(s, e + 1));
     const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null);
+    const txt = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : null);
     return {
       isPedido: p.isPedido === true,
-      marca: typeof p.marca === "string" && p.marca.trim() ? p.marca.trim() : null,
-      modelo: typeof p.modelo === "string" && p.modelo.trim() ? p.modelo.trim() : null,
+      cliente: txt(p.cliente)?.slice(0, 60) ?? null,
+      marca: txt(p.marca),
+      modelo: txt(p.modelo),
       anoMin: num(p.anoMin), anoMax: num(p.anoMax), precoMax: num(p.precoMax),
       cambio: typeof p.cambio === "string" ? p.cambio : null,
       observacao: typeof p.observacao === "string" ? p.observacao : null,
@@ -199,8 +340,26 @@ async function interpretar(apiKey: string, model: string | null, text: string): 
 
 // ─── Busca no marketplace (API pública /api/vehicles) ───────────────────────────────────
 
+async function marketplaceBase(sb: Sb): Promise<string> {
+  return String((await getIntegrationKey(sb, "TOTEX_MARKETPLACE_API_URL")) || DEFAULT_BASE).replace(/\/$/, "");
+}
+
+// deno-lint-ignore no-explicit-any
+function paraCarro(v: any, base: string): Carro {
+  return {
+    id: String(v.id),
+    titulo: [v.brand, v.model, v.version].filter(Boolean).map((x: string) => tituloBonito(String(x))).join(" "),
+    ano: Number(v.year) || null,
+    preco: Number.isFinite(Number(v.price)) ? Number(v.price) : null,
+    km: Number.isFinite(Number(v.mileage)) ? Number(v.mileage) : null,
+    cidade: v.city ?? null,
+    estado: v.state ?? null,
+    link: `${base}/veiculo/${v.id}`,
+  };
+}
+
 async function buscarMarketplace(sb: Sb, cfg: GrupoConfig, p: Pedido): Promise<Carro[]> {
-  const base = String((await getIntegrationKey(sb, "TOTEX_MARKETPLACE_API_URL")) || DEFAULT_BASE).replace(/\/$/, "");
+  const base = await marketplaceBase(sb);
   const tol = Math.max(0, Number(cfg.ano_tolerancia ?? 1));
   const folga = 1 + Math.max(0, Number(cfg.preco_folga_pct ?? 10)) / 100;
 
@@ -215,10 +374,9 @@ async function buscarMarketplace(sb: Sb, cfg: GrupoConfig, p: Pedido): Promise<C
   const res = await fetch(`${base}/api/vehicles?${qs}`, { headers: { Accept: "application/json" } });
   if (!res.ok) throw new Error(`marketplace ${res.status}`);
   const data = await res.json();
+  // deno-lint-ignore no-explicit-any
   const lista: any[] = Array.isArray(data?.data) ? data.data : [];
 
-  // A API casa por substring ("gol" traz "Golf"): exige cada palavra do modelo como palavra inteira.
-  const palavras = norm(p.modelo!).split(/[\s/]+/).filter((t) => /^[a-z0-9-]{2,}$/.test(t) && !/^\d{4}$/.test(t));
   const querAuto = p.cambio ? /auto/i.test(p.cambio) : null; // null = tanto faz
   const alvoAno = p.anoMin && p.anoMax ? (p.anoMin + p.anoMax) / 2 : (p.anoMin ?? p.anoMax ?? null);
 
@@ -229,19 +387,10 @@ async function buscarMarketplace(sb: Sb, cfg: GrupoConfig, p: Pedido): Promise<C
       const t = String(v.transmission || "").toUpperCase();
       if (querAuto === true && t === "MANUAL") return false;
       if (querAuto === false && (t === "AUTOMATIC" || t === "CVT")) return false;
-      const titulo = norm([v.brand, v.model, v.version].filter(Boolean).join(" "));
-      return palavras.length > 0 && palavras.every((w) => new RegExp(`(^|[^a-z0-9])${w}([^a-z0-9]|$)`).test(titulo));
+      // A API casa por substring ("gol" traz "Golf"): exige cada palavra do modelo como palavra inteira.
+      return titleMatches(p.modelo, [v.brand, v.model, v.version].filter(Boolean).join(" "));
     })
-    .map((v) => ({
-      id: String(v.id),
-      titulo: [v.brand, v.model, v.version].filter(Boolean).map((x: string) => tituloBonito(String(x))).join(" "),
-      ano: Number(v.year) || null,
-      preco: Number.isFinite(Number(v.price)) ? Number(v.price) : null,
-      km: Number.isFinite(Number(v.mileage)) ? Number(v.mileage) : null,
-      cidade: v.city ?? null,
-      estado: v.state ?? null,
-      link: `${base}/veiculo/${v.id}`,
-    }) as Carro);
+    .map((v) => paraCarro(v, base));
 
   // Mais perto do ano pedido primeiro; empate → mais barato
   carros.sort((a, b) => {
@@ -252,15 +401,75 @@ async function buscarMarketplace(sb: Sb, cfg: GrupoConfig, p: Pedido): Promise<C
   return carros.slice(0, Math.max(1, Number(cfg.max_carros ?? 3)));
 }
 
+/** Parecidos do NOSSO estoque (loja do tenant no marketplace), na faixa de preço do pedido. */
+async function buscarSimilares(sb: Sb, cfg: GrupoConfig, p: Pedido, precoRepasse: number | null): Promise<Carro[]> {
+  const max = Math.max(0, Number(cfg.max_similares ?? 3));
+  const precoRef = p.precoMax ?? precoRepasse;
+  if (max === 0 || !cfg.tenant_id || !precoRef) return [];
+
+  // "Nosso estoque" = a loja marcada no grupo; sem ela, a loja do tenant no marketplace.
+  let dealershipId: string | null = cfg.estoque_dealership_id ? String(cfg.estoque_dealership_id) : null;
+  if (!dealershipId) {
+    const { data: mapping } = await sb.from("marketplace_store_mappings")
+      .select("marketplace_store_id").eq("tenant_id", cfg.tenant_id).eq("active", true).limit(1).maybeSingle();
+    dealershipId = mapping?.marketplace_store_id ?? null;
+  }
+  if (!dealershipId) return [];
+
+  const base = await marketplaceBase(sb);
+  const qs = new URLSearchParams({ dealershipId: String(dealershipId), limit: "100", sort: "price_asc" });
+  const res = await fetch(`${base}/api/vehicles?${qs}`, { headers: { Accept: "application/json" } });
+  if (!res.ok) throw new Error(`marketplace ${res.status}`);
+  const data = await res.json();
+  const estoque: VeiculoEstoque[] = Array.isArray(data?.data) ? data.data : [];
+
+  return pickSimilares(p, estoque, { precoRef, precoFolgaPct: Number(cfg.preco_folga_pct ?? 10), max })
+    .map((v) => paraCarro(v, base));
+}
+
+/**
+ * Ofertas dos grupos de repasse marcados pra busca, dos últimos N dias. Lê só Ref., modelo e
+ * PREÇO FINAL (já com a margem por faixa aplicada na hora do post) — o que sai daqui pode ir pro grupo.
+ */
+async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: string[]): Promise<RepasseOferta[]> {
+  if (cfg.usar_repasse === false || !cfg.tenant_id) return [];
+  const { data: configs } = await sb.from("repasse_relay_config")
+    .select("id").eq("tenant_id", cfg.tenant_id).eq("usar_na_busca", true);
+  const ids = ((configs as { id: string }[] | null) ?? []).map((c) => c.id);
+  if (ids.length === 0) return [];
+
+  const dias = Math.max(1, Number(cfg.repasse_dias ?? 7));
+  const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
+  const { data: posts } = await sb.from("repasse_relay_posts")
+    .select("ref_code, modelo, preco_final, created_at")
+    .in("config_id", ids).eq("status", "posted").gte("created_at", desde)
+    .not("ref_code", "is", null).not("preco_final", "is", null)
+    .order("created_at", { ascending: false }).limit(1000);
+
+  return matchRepasse(p, (posts as RepassePost[] | null) ?? [], {
+    anoTolerancia: Number(cfg.ano_tolerancia ?? 1),
+    precoFolgaPct: Number(cfg.preco_folga_pct ?? 10),
+    max: Math.max(1, Number(cfg.max_repasse ?? 2)),
+    ignorarRefs,
+  });
+}
+
+// ─── Textos ──────────────────────────────────────────────────────────────────────────────
+
 function tituloBonito(s: string): string {
   // "CHEVROLET ONIX 1.0 TURBO" → "Chevrolet Onix 1.0 Turbo" (siglas curtas ficam: LTZ, GTS, TSI)
   return s.split(/\s+/).map((w) => (/^[A-ZÀ-Ú]{4,}$/.test(w) ? w[0] + w.slice(1).toLowerCase() : w)).join(" ");
 }
 
-function montarResposta(nome: string | undefined, p: Pedido, carros: Carro[]): string {
+function quemFala(nome: string | null | undefined): string {
   const primeiro = String(nome || "").trim().split(/\s+/)[0];
-  const quem = primeiro && !/^\d+$/.test(primeiro) ? `${primeiro}, ` : "";
-  const linhas = carros.map((c) => {
+  return primeiro && !/^\d+$/.test(primeiro) ? `${primeiro}, ` : "";
+}
+
+const doCliente = (p: Pedido) => (p.cliente ? ` (cliente ${p.cliente})` : "");
+
+function linhasCarros(carros: Carro[]): string {
+  return carros.map((c) => {
     const det = [
       c.ano ? String(c.ano) : null,
       c.km != null ? `${c.km.toLocaleString("pt-BR")} km` : null,
@@ -268,14 +477,48 @@ function montarResposta(nome: string | undefined, p: Pedido, carros: Carro[]): s
       c.cidade ? `${c.cidade}${c.estado ? "/" + c.estado : ""}` : null,
     ].filter(Boolean).join(" · ");
     return `🚗 *${c.titulo}*\n${det}\n👉 ${c.link}`;
-  });
+  }).join("\n\n");
+}
+
+/** Repasse: só título, preço final e Ref. Nada de grupo, contato ou preço de origem. */
+function linhasRepasse(ofertas: RepasseOferta[]): string {
+  return ofertas.map((o) => `• ${o.titulo} · ${brl(o.preco)} · Ref. ${o.ref}`).join("\n");
+}
+
+const AVISO_GESTOR = "fale com o gestor antes de oferecer";
+
+function montarResposta(nome: string | undefined, p: Pedido, carros: Carro[]): string {
   const um = carros.length === 1;
   return (
-    `🔎 ${quem}${um ? "encontrei no" : `encontrei ${carros.length} opções no`} *totexmotors.com* pro seu pedido de *${p.modelo}*:\n\n` +
-    linhas.join("\n\n") +
+    `🔎 ${quemFala(nome)}${um ? "encontrei no" : `encontrei ${carros.length} opções no`} *totexmotors.com* pro seu pedido de *${p.modelo}*:\n\n` +
+    linhasCarros(carros) +
     `\n\nQuer ver de perto ou fazer uma simulação? É só responder aqui.`
   );
 }
+
+function montarRespostaAberto(nome: string | undefined, p: Pedido, similares: Carro[], repasse: RepasseOferta[]): string {
+  let t = `📝 ${quemFala(nome)}não achei *${p.modelo}* no estoque agora. Pedido guardado${doCliente(p)}: aviso aqui quando entrar.`;
+  if (similares.length > 0) t += `\n\nNo nosso estoque, na mesma faixa:\n\n${linhasCarros(similares)}`;
+  if (repasse.length > 0) t += `\n\n📦 Opção de repasse (${AVISO_GESTOR}):\n${linhasRepasse(repasse)}`;
+  return t;
+}
+
+function montarAvisoChegou(nome: string | null, p: Pedido, carros: Carro[]): string {
+  return (
+    `🚗 ${quemFala(nome)}chegou carro pro pedido de *${p.modelo}*${doCliente(p)}:\n\n` +
+    linhasCarros(carros) +
+    `\n\nAvise o cliente e marque o pedido como avisado no Totexgest.`
+  );
+}
+
+function montarAvisoRepasse(nome: string | null, p: Pedido, ofertas: RepasseOferta[]): string {
+  return (
+    `📦 ${quemFala(nome)}apareceu opção de repasse pro pedido de *${p.modelo}*${doCliente(p)} (${AVISO_GESTOR}):\n` +
+    linhasRepasse(ofertas)
+  );
+}
+
+// ─── Log ─────────────────────────────────────────────────────────────────────────────────
 
 async function registrar(
   sb: Sb, cfg: GrupoConfig, input: EncomendaInput, text: string, p: Pedido | null, extra: Record<string, unknown>,
@@ -288,6 +531,7 @@ async function registrar(
       member_phone: input.senderPhone ?? null,
       member_name: input.senderName ?? null,
       raw_text: text.slice(0, 2000),
+      cliente_nome: p?.cliente ?? null,
       marca: p?.marca ?? null,
       modelo: p?.modelo ?? null,
       ano_min: p?.anoMin ?? null,
