@@ -33,6 +33,34 @@ const DEFAULT_MODEL = CLAUDE_SONNET;
 
 const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type, x-internal-token" };
 const json = (b: unknown, s = 200) => new Response(JSON.stringify(b), { status: s, headers: { ...cors, "Content-Type": "application/json" } });
+
+// ───────────── foto do carro com CORS liberado (vídeo gravado no navegador) ─────────────
+// O CDN das fotos (Autoconf) não manda Access-Control-Allow-Origin. Sem esse cabeçalho o navegador
+// não deixa desenhar a foto no canvas do vídeo e a gravação morre em "foto não carregou".
+// Esta rota busca a foto e devolve com CORS. Só repassa IMAGEM, por HTTPS, de host conhecido
+// (extras em VEHICLE_PHOTO_HOSTS, separados por vírgula) e sem seguir redirecionamento.
+const FOTO_HOSTS = ["autoconf.com.br", "totexmotors.com", new URL(SUPABASE_URL).hostname];
+const FOTO_MAX_BYTES = 12_000_000;
+const hostPermitido = (host: string, lista: string[]) => lista.some((h) => host === h || host.endsWith("." + h));
+
+async function fotoProxy(sb: any, raw: string | null): Promise<Response> {
+  let u: URL;
+  try { u = new URL(String(raw || "")); } catch { return json({ error: "URL da foto inválida." }, 400); }
+  if (u.protocol !== "https:") return json({ error: "Só HTTPS." }, 400);
+  const host = u.hostname.toLowerCase();
+  if (!hostPermitido(host, FOTO_HOSTS)) {
+    const extras = String((await getIntegrationKey(sb, "VEHICLE_PHOTO_HOSTS")) || "").split(/[\s,;]+/).map((h) => h.trim().toLowerCase()).filter(Boolean);
+    if (!hostPermitido(host, extras)) return json({ error: "Host de foto não permitido." }, 403);
+  }
+  const r = await fetch(u.toString(), { headers: { accept: "image/*" }, redirect: "manual" });
+  if (r.status !== 200) return json({ error: `Foto indisponível (${r.status}).` }, 502);
+  const tipo = (r.headers.get("content-type") || "").toLowerCase();
+  if (!tipo.startsWith("image/")) return json({ error: "O endereço não é uma imagem." }, 415);
+  if (Number(r.headers.get("content-length") || 0) > FOTO_MAX_BYTES) return json({ error: "Foto grande demais." }, 413);
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  if (bytes.length > FOTO_MAX_BYTES) return json({ error: "Foto grande demais." }, 413);
+  return new Response(bytes, { headers: { ...cors, "Content-Type": tipo, "Cache-Control": "public, max-age=86400" } });
+}
 const html = (h: string, s = 200, cache = "public, max-age=300") => new Response(h, { status: s, headers: { ...cors, "Content-Type": "text/html; charset=utf-8", "Cache-Control": cache } });
 
 const slugify = (s: string) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 70);
@@ -180,6 +208,7 @@ Deno.serve(async (req) => {
   if (req.method === "GET") {
     const url = new URL(req.url);
     const slug = (url.searchParams.get("slug") || url.pathname.split("/").filter(Boolean).pop() || "").toLowerCase();
+    if (slug === "foto" && url.searchParams.has("u")) return await fotoProxy(sb, url.searchParams.get("u"));
     if (!slug || slug === "vehicle-page") return json({ ok: true, service: "vehicle-page" });
     const { data: row } = await sb.from("vehicle_pages").select("*").eq("slug", slug).maybeSingle();
     const preview = url.searchParams.get("preview") === "1";
@@ -306,14 +335,26 @@ Deno.serve(async (req) => {
       const { data: ag } = await sb.from("agents_registry").select("settings").eq("tenant_id", tenantId).eq("is_active", true).order("created_at").limit(1).maybeSingle();
       const vr = ((ag?.settings as any)?.voice_reply || {}) as Partial<VoiceReplyConfig>;
       const cfg: VoiceReplyConfig = { ...DEFAULT_VOICE_REPLY, ...vr, enabled: true, mode: "always", max_chars: 2000, eleven: { ...DEFAULT_VOICE_REPLY.eleven, ...(vr.eleven || {}) } };
-      const audio = await synthesizeSpeech(sb, texto.slice(0, 1200), tenantId, cfg);
+      // Voz própria do vídeo: VEHICLE_VIDEO_VOICE_ID = voice_id da ElevenLabs (da loja ou global).
+      // Se ela falhar (chave ausente, voz apagada), cai na voz do agente e avisa na tela.
+      const videoVoice = String((await getIntegrationKey(sb, "VEHICLE_VIDEO_VOICE_ID", tenantId)) || "").trim();
+      const videoModel = String((await getIntegrationKey(sb, "VEHICLE_VIDEO_VOICE_MODEL", tenantId)) || "").trim();
+      let audio = null as Awaited<ReturnType<typeof synthesizeSpeech>>;
+      let aviso: string | null = null;
+      if (videoVoice) {
+        audio = await synthesizeSpeech(sb, texto.slice(0, 1200), tenantId, {
+          ...cfg, provider: "elevenlabs", voice: videoVoice, eleven: { ...cfg.eleven, ...(videoModel ? { model_id: videoModel } : {}) },
+        });
+        if (!audio) aviso = "A voz escolhida para os vídeos não respondeu; usei a voz padrão. Confira a chave da ElevenLabs em Integrações.";
+      }
+      if (!audio) audio = await synthesizeSpeech(sb, texto.slice(0, 1200), tenantId, cfg);
       if (!audio) return json({ error: "Não consegui gerar a narração (confira as chaves de voz em Integrações)." }, 502);
       const ext = audio.mime === "audio/mpeg" ? "mp3" : "ogg";
       const path = `${tenantId}/${row.id}/narracao_${Date.now()}.${ext}`;
       const { error: upErr } = await sb.storage.from(MEDIA_BUCKET).upload(path, audio.bytes, { contentType: audio.mime, upsert: true });
       if (upErr) return json({ error: `Upload da narração: ${upErr.message}` }, 500);
       const { data: pu } = sb.storage.from(MEDIA_BUCKET).getPublicUrl(path);
-      return json({ url: pu.publicUrl, texto: prepareTextForSpeech(texto), provider: audio.provider, mime: audio.mime });
+      return json({ url: pu.publicUrl, texto: prepareTextForSpeech(texto), provider: audio.provider, mime: audio.mime, aviso });
     }
 
     // Vídeo gerado no navegador e já enviado pro bucket → registra na página
