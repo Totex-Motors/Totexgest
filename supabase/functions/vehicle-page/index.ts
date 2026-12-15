@@ -323,7 +323,8 @@ Deno.serve(async (req) => {
       if (!row || row.tenant_id !== tenantId) return json({ error: "Página não encontrada." }, 404);
       const v = row.vehicle as PageVehicle; const c = (row.content || {}) as PageContent;
       // curto de propósito: vídeo de rede social (~20-25 s de fala)
-      const primeiraFrase = (t: string) => (t.match(/^[^.!?]+[.!?]/)?.[0] || t).trim();
+      // o ponto só fecha a frase se vier seguido de espaço ou fim: "2.0", "1.6" e "R$ 45.980" não cortam
+      const primeiraFrase = (t: string) => (t.match(/^.*?[.!?](?=\s|$)/s)?.[0] || t).trim();
       const texto = String(body.texto || "").trim() || [
         c.headline || v.titulo,
         c.resumo?.[0] ? primeiraFrase(c.resumo[0]) : "",
