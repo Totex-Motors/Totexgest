@@ -45,6 +45,7 @@ Duas ferramentas abrem uma **tela** na conversa (Claude Desktop / claude.ai), em
 | `responder` (canal, id, texto) + `envio_status` | `mcp_responder`, `mcp_envio_status` | sem tela — enfileira o envio pelas edge functions oficiais (`send-whatsapp-cloud` / `instagram-send-dm`) via pg_net com o token interno; a tela do inbox usa e confirma com `envio_status`. Só dentro da janela de 24h da Meta. **Nunca UAZAPI** |
 | `agenda_semana` (inicio) | `mcp_agenda_semana` | `ui://totexgest/agenda-semana.html` — segunda a domingo, navega entre semanas, clica no lead e abre a ficha |
 | `ranking_time` (periodo) | `mcp_ranking_time` | `ui://totexgest/ranking.html` — vendas, valor, abertos, perdidas, leads novos, responderam, tarefas feitas/atrasadas por vendedor |
+| `pedidos_clientes` | `mcp_pedidos_clientes` | sem tela — fila das encomendas: aguardando, chegou (falta avisar o cliente), vencendo; alimenta o widget do gestor |
 
 Como funciona: a ferramenta devolve `structuredContent` + `_meta.ui.resourceUri`; o Claude lê o
 recurso (HTML em `api/_lib/ui.ts`, mimeType `text/html;profile=mcp-app`) e abre num iframe
