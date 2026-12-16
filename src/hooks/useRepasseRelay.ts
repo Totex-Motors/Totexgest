@@ -61,6 +61,8 @@ export interface RepasseLogRow {
   ref_code: string | null;
   skip_reason: string | null;
   error: string | null;
+  /** Quem postou o anúncio no grupo de repasse (nome no WhatsApp). */
+  sender?: string | null;
   created_at: string;
 }
 
@@ -198,7 +200,7 @@ export function useRepasseLog(limit = 20, ref = "") {
     queryFn: async () => {
       let q = supabase
         .from("repasse_relay_posts")
-        .select("id, config_id, source_message_id, source_text, target_group_jid, modelo, preco_original, margem, preco_final, post_text, status, ref_code, skip_reason, error, created_at")
+        .select("id, config_id, source_message_id, source_text, target_group_jid, modelo, preco_original, margem, preco_final, post_text, status, ref_code, skip_reason, error, sender, created_at")
         .order("created_at", { ascending: false })
         .limit(limit);
       if (term) q = q.ilike("ref_code", `${term}%`);

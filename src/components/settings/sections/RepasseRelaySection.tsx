@@ -572,6 +572,14 @@ function PostDetalhe({ row, config }: { row: RepasseLogRow; config?: RepasseConf
         </p>
       )}
 
+      {(row.sender || row.preco_original != null) && (
+        <p className="text-xs text-muted-foreground">
+          {row.sender ? <>Postado por <span className="font-medium text-foreground">{row.sender}</span></> : null}
+          {row.sender && row.preco_original != null ? " · " : null}
+          {row.preco_original != null ? <>preço de origem <span className="font-medium text-foreground">{brl(row.preco_original)}</span></> : null}
+        </p>
+      )}
+
       {row.source_text && (
         <div>
           <button type="button" className="text-[11px] text-muted-foreground underline" onClick={() => setVerOrigem(!verOrigem)}>
