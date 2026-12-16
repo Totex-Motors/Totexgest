@@ -33,7 +33,7 @@ type McpRpc =
   | 'mcp_intermediacao_repasse' | 'mcp_criar_tarefa' | 'mcp_concluir_tarefa' | 'mcp_decidir_aprovacao'
   | 'mcp_ranking_time' | 'mcp_agenda_hoje' | 'mcp_buscar_lead' | 'mcp_agendar_followup'
   | 'mcp_ficha_lead' | 'mcp_pipeline_do_dia' | 'mcp_inbox' | 'mcp_conversa' | 'mcp_responder' | 'mcp_envio_status'
-  | 'mcp_agenda_semana' | 'mcp_indicacoes' | 'mcp_indicacao_marcar_pago';
+  | 'mcp_agenda_semana' | 'mcp_indicacoes' | 'mcp_indicacao_marcar_pago' | 'mcp_pedidos_clientes';
 
 async function verifyToken(token: string) {
   // O servidor OAuth do Supabase não amarra o token ao recurso (sem RFC 8707),
@@ -204,6 +204,12 @@ function buildServer(context: TenantContext, rpc: ReturnType<typeof rpcClient>) 
     description: 'Programa de indicação (R$ 200 no sinal + R$ 800 na venda, até 5 por indicador): resumo, pagamentos A PAGAR (com PIX/WhatsApp do indicador e o lead), ranking de indicadores e o link público de cadastro. Use quando pedirem "indicações", "indicadores", "quanto devo pagar de indicação".',
     annotations: { readOnlyHint: true, openWorldHint: false },
   }, async () => { try { return asText(await rpc('mcp_indicacoes')); } catch (e) { return asFail(e instanceof Error ? e.message : 'Falhou'); } });
+
+  server.registerTool('pedidos_clientes', {
+    title: 'Pedidos de clientes',
+    description: 'Carros que os clientes pediram e a loja ainda não tinha (grupo de encomenda + tela Pedidos de clientes): quantos aguardam, quantos já têm carro no estoque esperando o vendedor avisar o cliente, e a lista com cliente, vendedor, carro, há quantos dias e o carro que chegou. Use quando pedirem "pedidos de clientes", "encomendas", "quem está esperando carro", "chegou carro pra alguém".',
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async () => { try { return asText(await rpc('mcp_pedidos_clientes')); } catch (e) { return asFail(e instanceof Error ? e.message : 'Falhou'); } });
 
   if (context.can_write) {
     server.registerTool('marcar_indicacao_paga', {
