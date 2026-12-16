@@ -68,6 +68,8 @@ interface RelayConfig {
   max_source_price: number | null;
   post_without_price: boolean;
   active: boolean;
+  /** true = o grupo só alimenta a busca das encomendas: o carro é lido e catalogado, mas NÃO é repostado na comunidade. */
+  so_busca?: boolean | null;
 }
 
 interface TransformResult {
@@ -277,7 +279,8 @@ async function relayOne(sb: Sb, config: RelayConfig, input: RelayInput): Promise
   const t = await transform(anthropicKey, config, text);
 
   // 5) Preço + filtros (conta feita no código)
-  if (t.precoOriginal == null && !config.post_without_price) {
+  // (grupo só de busca precisa do preço: sem ele não há o que mostrar numa encomenda)
+  if (t.precoOriginal == null && (config.so_busca || !config.post_without_price)) {
     await logPost(sb, config, input, { status: "skipped", skip_reason: "sem preço claro", modelo: t.modelo });
     return;
   }
@@ -296,6 +299,23 @@ async function relayOne(sb: Sb, config: RelayConfig, input: RelayInput): Promise
   const ref = await reserveRef(sb, config, input, t.modelo);
   if (!ref) return; // outra execução já está postando esta mesma mensagem
   r.post = withRef(r.post, ref);
+
+  // 5b) Grupo SÓ DE BUSCA: cataloga (Ref. + preço final com a margem da faixa) e para aqui.
+  //     Nada é enviado a grupo nenhum; a oferta aparece nas encomendas (_shared/encomendas.ts).
+  if (config.so_busca) {
+    await logPost(sb, config, input, {
+      status: "catalogado",
+      modelo: t.modelo,
+      preco_original: r.orig,
+      margem: r.margin,
+      preco_final: r.final,
+      post_text: null,
+      ref_code: ref,
+      error: null,
+    });
+    console.log("[repasse-relay] catalogado (só busca):", t.modelo, r.final != null ? brl(r.final) : "(sem preço)");
+    return;
+  }
 
   // 6) Política inviolável: alvo tem que ser grupo/canal
   const allowed = await uazapiTargetAllowed(

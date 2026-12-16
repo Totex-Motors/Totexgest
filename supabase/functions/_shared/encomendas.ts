@@ -428,7 +428,7 @@ async function buscarSimilares(sb: Sb, cfg: GrupoConfig, p: Pedido, precoRepasse
 }
 
 /**
- * Ofertas dos grupos de repasse marcados pra busca, dos últimos N dias. Lê só Ref., modelo e
+ * Ofertas dos grupos de repasse marcados pra busca, dos últimos N dias (repostadas na comunidade ou só catalogadas). Lê só Ref., modelo e
  * PREÇO FINAL (já com a margem por faixa aplicada na hora do post) — o que sai daqui pode ir pro grupo.
  */
 async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: string[]): Promise<RepasseOferta[]> {
@@ -442,7 +442,7 @@ async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: s
   const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
   const { data: posts } = await sb.from("repasse_relay_posts")
     .select("ref_code, modelo, preco_final, created_at")
-    .in("config_id", ids).eq("status", "posted").gte("created_at", desde)
+    .in("config_id", ids).in("status", ["posted", "catalogado"]).gte("created_at", desde)
     .not("ref_code", "is", null).not("preco_final", "is", null)
     .order("created_at", { ascending: false }).limit(1000);
 
