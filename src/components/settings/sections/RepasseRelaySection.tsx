@@ -54,6 +54,7 @@ type FormState = {
   signature: string;
   post_without_price: boolean;
   active: boolean;
+  so_busca: boolean;
 };
 
 const cloneTiers = (t?: RepasseMarginTier[] | null): RepasseMarginTier[] =>
@@ -62,14 +63,14 @@ const cloneTiers = (t?: RepasseMarginTier[] | null): RepasseMarginTier[] =>
 const EMPTY: FormState = {
   instance_id: "", source_group_jid: "", target_group_jid: "",
   margin: 5000, margin_tiers: cloneTiers(), voice: "equilibrado", signature: "TOTEX Motors",
-  post_without_price: false, active: true,
+  post_without_price: false, active: true, so_busca: false,
 };
 
 const fromConfig = (c: RepasseConfig): FormState => ({
   id: c.id, instance_id: c.instance_id,
   source_group_jid: c.source_group_jid, target_group_jid: c.target_group_jid,
   margin: Number(c.margin) || 5000, margin_tiers: cloneTiers(c.margin_tiers), voice: c.voice, signature: c.signature,
-  post_without_price: c.post_without_price, active: c.active,
+  post_without_price: c.post_without_price, active: c.active, so_busca: !!c.so_busca,
 });
 
 export function RepasseRelaySection() {
@@ -166,7 +167,7 @@ export function RepasseRelaySection() {
         source_group_name: groupName(form.source_group_jid, selected?.source_group_name ?? null),
       });
       setSelectedId(id);
-      toast.success("Configuração salva. A partir de agora os carros do repasse são repostados sozinhos.");
+      toast.success(form.so_busca ? "Configuração salva. Os carros deste grupo passam a aparecer só na busca dos pedidos." : "Configuração salva. A partir de agora os carros do repasse são repostados sozinhos.");
     } catch (e) {
       toast.error(e instanceof Error ? e.message : "Erro ao salvar");
     }
@@ -243,6 +244,14 @@ export function RepasseRelaySection() {
               <p className="text-xs text-muted-foreground">Desligado = os carros do repasse não são repostados.</p>
             </div>
             <Switch checked={form.active} onCheckedChange={(active) => setForm({ ...form, active })} />
+          </div>
+
+          <div className="flex items-center justify-between">
+            <div>
+              <Label>Só busca (não repostar)</Label>
+              <p className="text-xs text-muted-foreground">Ligado = os carros deste grupo só aparecem como opção de repasse nos pedidos de clientes, com Ref. e preço final. Nada é postado na comunidade.</p>
+            </div>
+            <Switch checked={form.so_busca} onCheckedChange={(so_busca) => setForm({ ...form, so_busca })} />
           </div>
 
           <div className="space-y-1.5">
@@ -457,8 +466,8 @@ function LogCard({ configs }: { configs: RepasseConfig[] }) {
   const [aberto, setAberto] = useState<string | null>(null);
   const codeOf = (configId: string | null) => configs.find((c) => c.id === configId)?.code ?? null;
   const nameOf = (configId: string | null) => configs.find((c) => c.id === configId)?.source_group_name ?? null;
-  const statusColor = (s: string) => s === "posted" ? "text-emerald-600" : s === "error" ? "text-destructive" : "text-muted-foreground";
-  const statusLabel = (s: string) => s === "posted" ? "postado" : s === "error" ? "erro" : "pulado";
+  const statusColor = (s: string) => s === "posted" ? "text-emerald-600" : s === "catalogado" ? "text-sky-600" : s === "error" ? "text-destructive" : "text-muted-foreground";
+  const statusLabel = (s: string) => s === "posted" ? "postado" : s === "catalogado" ? "só busca" : s === "error" ? "erro" : "pulado";
 
   return (
     <Card>
@@ -498,7 +507,7 @@ function LogCard({ configs }: { configs: RepasseConfig[] }) {
                   {row.ref_code && <p className="text-[11px] font-mono text-muted-foreground">Ref. {row.ref_code}{nameOf(row.config_id) ? ` · ${nameOf(row.config_id)}` : ""}</p>}
                   <p className="text-[11px] text-muted-foreground truncate">
                     {new Date(row.created_at).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}
-                    {row.status === "posted" && row.preco_final != null && <> · {brl(row.preco_final)}</>}
+                    {(row.status === "posted" || row.status === "catalogado") && row.preco_final != null && <> · {brl(row.preco_final)}</>}
                     {row.status === "skipped" && row.skip_reason && <> · {row.skip_reason}</>}
                     {row.status === "error" && row.error && row.error !== "enviando…" && <> · {row.error}</>}
                   </p>
@@ -560,6 +569,14 @@ function PostDetalhe({ row, config }: { row: RepasseLogRow; config?: RepasseConf
       {row.status === "posted" && row.ref_code && (
         <p className="text-[11px] text-muted-foreground">
           O WhatsApp não abre uma mensagem de grupo direto por link: abra o grupo, toque na lupa e cole a Ref. ({row.ref_code}) que o carro aparece.
+        </p>
+      )}
+
+      {(row.sender || row.preco_original != null) && (
+        <p className="text-xs text-muted-foreground">
+          {row.sender ? <>Postado por <span className="font-medium text-foreground">{row.sender}</span></> : null}
+          {row.sender && row.preco_original != null ? " · " : null}
+          {row.preco_original != null ? <>preço de origem <span className="font-medium text-foreground">{brl(row.preco_original)}</span></> : null}
         </p>
       )}
 

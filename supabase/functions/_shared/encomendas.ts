@@ -67,6 +67,9 @@ interface GrupoConfig {
   max_similares?: number | null;
   validade_dias?: number | null;
   estoque_dealership_id?: string | null;
+  /** Grupo só do gestor: recebe a ORIGEM de cada oferta de repasse (grupo, quem postou, preço original, anúncio). */
+  gestor_group_jid?: string | null;
+  gestor_group_name?: string | null;
 }
 
 interface Pedido {
@@ -179,6 +182,7 @@ async function processar(sb: Sb, cfg: GrupoConfig, input: EncomendaInput, text: 
   try {
     await enviarNoGrupo(sb, cfg, resposta, input.messageId, similares.length > 0);
     await registrar(sb, cfg, input, text, pedido, { ...aberto, resposta, respondido_at: new Date().toISOString() });
+    await avisarGestor(sb, cfg, pedido, input.senderName, repasse);
   } catch (e) {
     console.warn("[encomendas] pedido aberto gravado, resposta não saiu:", (e as Error).message);
     await registrar(sb, cfg, input, text, pedido, { ...aberto, erro: (e as Error).message });
@@ -245,6 +249,7 @@ export async function recheckEncomendas(sb: Sb): Promise<RecheckResult> {
           await sb.from("encomenda_pedidos").update({
             repasse_ofertas: [...jaMostradas, ...novas].slice(-20), verificado_at: verificado, erro: null,
           }).eq("id", row.id);
+          await avisarGestor(sb, cfg, pedido, row.member_name, novas);
           avisos++; out.repasse++;
           continue;
         }
@@ -290,6 +295,91 @@ async function enviarNoGrupo(sb: Sb, cfg: GrupoConfig, texto: string, replyId: s
     body: JSON.stringify({ number: cfg.group_jid, text: texto, ...(replyId ? { replyid: replyId } : {}), linkPreview }),
   });
   if (!res.ok) throw new Error(`UAZAPI ${res.status}: ${(await res.text()).slice(0, 200)}`);
+}
+
+// ─── Grupo do gestor: a origem de cada oferta de repasse (só o gestor vê) ────────────────
+// O vendedor vê Ref. + preço final no grupo de encomenda. O gestor recebe, num grupo só dele, de qual
+// grupo veio, quem postou, o preço de origem, a margem e o anúncio original (com a foto, quando há).
+
+const normNome = (s: unknown) => String(s ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "");
+const dataHora = (iso: string) => new Intl.DateTimeFormat("pt-BR", { timeZone: "America/Sao_Paulo", day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }).format(new Date(iso));
+
+/** JID do grupo do gestor: o gravado, ou achado pelo nome na lista de grupos do número (e gravado pra próxima). */
+async function gestorJid(sb: Sb, cfg: GrupoConfig, apiUrl: string, token: string): Promise<string | null> {
+  if (cfg.gestor_group_jid) return normJid(cfg.gestor_group_jid);
+  const alvo = normNome(cfg.gestor_group_name);
+  if (!alvo) return null;
+  const res = await fetch(`${apiUrl}/group/list`, { headers: { token } });
+  if (!res.ok) return null;
+  const d = await res.json().catch(() => null);
+  // deno-lint-ignore no-explicit-any
+  const lista: any[] = Array.isArray(d?.groups) ? d.groups : Array.isArray(d?.Groups) ? d.Groups : Array.isArray(d) ? d : [];
+  const g = lista.find((x) => normNome(x?.Name ?? x?.name ?? x?.subject) === alvo);
+  const jid = normJid(g?.JID ?? g?.jid ?? g?.id);
+  if (!jid.endsWith("@g.us")) return null;
+  cfg.gestor_group_jid = jid;
+  await sb.from("encomenda_grupos").update({ gestor_group_jid: jid }).eq("id", cfg.id);
+  return jid;
+}
+
+/** Best-effort: nunca derruba o fluxo do pedido. Só posta em grupo (guarda uazapiTargetAllowed). */
+async function avisarGestor(sb: Sb, cfg: GrupoConfig, p: Pedido, vendedor: string | null | undefined, ofertas: RepasseOferta[]): Promise<void> {
+  try {
+    if (ofertas.length === 0 || !cfg.tenant_id || (!cfg.gestor_group_jid && !cfg.gestor_group_name)) return;
+    const { data: inst } = await sb.from("whatsapp_instances")
+      .select("id, api_url, api_key, provider, group_only").eq("id", cfg.instance_id).single();
+    const apiUrl = String(inst?.api_url || "").replace(/\/$/, "");
+    if (!inst || !apiUrl || !inst.api_key) return;
+    const jid = await gestorJid(sb, cfg, apiUrl, inst.api_key);
+    if (!jid) { console.warn("[encomendas] grupo do gestor não encontrado:", cfg.gestor_group_name); return; }
+    if (jid === normJid(cfg.group_jid)) return; // a origem nunca vai pro grupo de encomenda
+
+    const { data: posts } = await sb.from("repasse_relay_posts")
+      .select("ref_code, config_id, modelo, preco_original, margem, preco_final, source_text, sender, created_at, source_message_id, message_type, photo_message_id")
+      .eq("tenant_id", cfg.tenant_id).in("ref_code", ofertas.map((o) => o.ref));
+    const { data: configs } = await sb.from("repasse_relay_config").select("id, code, source_group_name").eq("tenant_id", cfg.tenant_id);
+
+    for (const o of ofertas) {
+      // deno-lint-ignore no-explicit-any
+      const post = ((posts as any[] | null) ?? []).find((x) => x.ref_code === o.ref);
+      if (!post) continue;
+      // deno-lint-ignore no-explicit-any
+      const g = ((configs as any[] | null) ?? []).find((c) => c.id === post.config_id);
+      const cabeca = montarAvisoGestor(p, vendedor, o, {
+        grupo: g?.source_group_name ?? null, codigo: g?.code ?? null, quem: post.sender ?? null, quando: dataHora(post.created_at),
+        precoOrigem: post.preco_original != null ? Number(post.preco_original) : null, margem: post.margem != null ? Number(post.margem) : null,
+      });
+      const anuncio = String(post.source_text || "").trim();
+      const ok = await uazapiTargetAllowed(sb, { id: inst.id, provider: inst.provider, group_only: inst.group_only }, jid, "encomendas-gestor", cabeca);
+      if (!ok) return;
+
+      // com a foto do anúncio quando a origem foi imagem (legenda mais curta); senão, texto
+      const fotoId = /image/i.test(String(post.message_type || "")) ? post.source_message_id : post.photo_message_id;
+      let enviado = false;
+      if (fotoId) {
+        const dl = await fetch(`${apiUrl}/message/download`, {
+          method: "POST", headers: { "Content-Type": "application/json", token: inst.api_key }, body: JSON.stringify({ id: fotoId, return_link: true }),
+        }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+        const link = dl?.fileURL || dl?.FileURL || dl?.url || dl?.link || dl?.download_url || null;
+        if (link) {
+          const res = await fetch(`${apiUrl}/send/media`, {
+            method: "POST", headers: { "Content-Type": "application/json", token: inst.api_key },
+            body: JSON.stringify({ number: jid, type: "image", file: link, text: anuncio ? `${cabeca}\n\nAnúncio original:\n${anuncio.slice(0, 600)}` : cabeca }),
+          });
+          enviado = res.ok;
+        }
+      }
+      if (!enviado) {
+        const res = await fetch(`${apiUrl}/send/text`, {
+          method: "POST", headers: { "Content-Type": "application/json", token: inst.api_key },
+          body: JSON.stringify({ number: jid, text: anuncio ? `${cabeca}\n\nAnúncio original:\n${anuncio.slice(0, 1500)}` : cabeca, linkPreview: false }),
+        });
+        if (!res.ok) console.warn("[encomendas] aviso ao gestor não saiu:", res.status);
+      }
+    }
+  } catch (e) {
+    console.warn("[encomendas] aviso ao gestor falhou:", (e as Error).message);
+  }
 }
 
 // ─── IA: interpreta o pedido (só extrai; a busca e a resposta são do código) ──────────────
@@ -428,7 +518,7 @@ async function buscarSimilares(sb: Sb, cfg: GrupoConfig, p: Pedido, precoRepasse
 }
 
 /**
- * Ofertas dos grupos de repasse marcados pra busca, dos últimos N dias. Lê só Ref., modelo e
+ * Ofertas dos grupos de repasse marcados pra busca, dos últimos N dias (repostadas na comunidade ou só catalogadas). Lê só Ref., modelo e
  * PREÇO FINAL (já com a margem por faixa aplicada na hora do post) — o que sai daqui pode ir pro grupo.
  */
 async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: string[]): Promise<RepasseOferta[]> {
@@ -442,7 +532,7 @@ async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: s
   const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
   const { data: posts } = await sb.from("repasse_relay_posts")
     .select("ref_code, modelo, preco_final, created_at")
-    .in("config_id", ids).eq("status", "posted").gte("created_at", desde)
+    .in("config_id", ids).in("status", ["posted", "catalogado"]).gte("created_at", desde)
     .not("ref_code", "is", null).not("preco_final", "is", null)
     .order("created_at", { ascending: false }).limit(1000);
 
@@ -515,6 +605,26 @@ function montarAvisoRepasse(nome: string | null, p: Pedido, ofertas: RepasseOfer
   return (
     `📦 ${quemFala(nome)}apareceu opção de repasse pro pedido de *${p.modelo}*${doCliente(p)} (${AVISO_GESTOR}):\n` +
     linhasRepasse(ofertas)
+  );
+}
+
+/** Só pro grupo do gestor: aqui a origem aparece inteira. */
+function montarAvisoGestor(
+  p: Pedido, vendedor: string | null | undefined, o: RepasseOferta,
+  origem: { grupo: string | null; codigo: string | null; quem: string | null; quando: string; precoOrigem: number | null; margem: number | null },
+): string {
+  const grupo = [origem.grupo, origem.codigo ? `(${origem.codigo})` : null].filter(Boolean).join(" ") || "grupo de repasse";
+  const valores = [
+    origem.precoOrigem != null ? `Preço de origem: ${brl(origem.precoOrigem)}` : null,
+    origem.margem != null ? `margem ${brl(origem.margem)}` : null,
+    `final ${brl(o.preco)}`,
+  ].filter(Boolean).join(" · ");
+  return (
+    `📦 *Repasse oferecido* · Ref. ${o.ref}\n` +
+    `Carro: *${o.titulo}*\n` +
+    `Pedido: *${p.modelo}*${doCliente(p)} · vendedor ${String(vendedor || "").trim() || "não informado"}\n` +
+    `Origem: ${grupo}${origem.quem ? ` · postado por ${origem.quem}` : ""} · ${origem.quando}\n` +
+    valores
   );
 }
 
