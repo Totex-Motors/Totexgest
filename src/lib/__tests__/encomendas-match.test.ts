@@ -1,8 +1,12 @@
 import { describe, expect, it } from "vitest";
 import { abaDoPedido } from "../encomendaPedidos";
 import {
+  anuncioVazaOrigem,
   foldSound,
   janelaRepasseDias,
+  margemEncomenda,
+  precoOrigemDoPost,
+  precoParaEncomenda,
   matchRepasse,
   matchRepassePrioridade,
   modelWords,
@@ -203,5 +207,52 @@ describe("repasse — Abaixo da Tabela primeiro, até 5 dias", () => {
     expect(janelaRepasseDias(3)).toBe(3);
     expect(janelaRepasseDias(null)).toBe(5);
     expect(janelaRepasseDias(0)).toBe(5);
+  });
+});
+
+describe("repasse no grupo de encomenda — margem fixa de R$ 12 mil", () => {
+  const hrv = { ref_code: "R3-1712-1520", modelo: "Honda HR-V EX 2016", preco_final: 64990, preco_original: 59990, margem: 5000, created_at: "2026-12-17T18:20:00Z", status: "catalogado" };
+
+  it("o preço do vendedor é a origem + 12 mil, não o da comunidade", () => {
+    expect(margemEncomenda(null)).toBe(12000);
+    expect(margemEncomenda(undefined)).toBe(12000);
+    expect(margemEncomenda("15000")).toBe(15000);
+    expect(margemEncomenda(0)).toBe(0);
+    expect(precoParaEncomenda(hrv, margemEncomenda(null))).toBe(71990);
+  });
+
+  it("sem preço de origem gravado, desfaz a margem da comunidade; sem preço nenhum, não há oferta", () => {
+    expect(precoOrigemDoPost({ ...hrv, preco_original: null })).toBe(59990);
+    expect(precoParaEncomenda({ ...hrv, preco_original: null }, 12000)).toBe(71990);
+    expect(precoParaEncomenda({ ...hrv, preco_original: null, preco_final: null }, 12000)).toBeNull();
+  });
+
+  it("o teto do cliente é comparado com o preço do vendedor", () => {
+    const doGrupo = [{ ...hrv, preco_final: precoParaEncomenda(hrv, 12000) }];
+    const hr = (precoMax: number) => ({ modelo: "HR-V", anoMin: null, anoMax: null, precoMax });
+    expect(matchRepasse(hr(70000), doGrupo)).toHaveLength(1); // 71.990 cabe em 70 mil + 10%
+    expect(matchRepasse(hr(65000), doGrupo)).toHaveLength(0); // 65 mil + 10% = 71.500
+    expect(matchRepasse(hr(70000), doGrupo)[0]).toMatchObject({ ref: "R3-1712-1520", preco: 71990 });
+  });
+});
+
+describe("anuncioVazaOrigem — trava do anúncio do grupo de encomenda", () => {
+  const bom = "🔥 *HONDA HR-V EX 2016*\n💰 FIPE: R$ 81.000\n✅ VALOR TOTEX: R$ 71.990\n📍 SP · 148.000 km · Automático";
+
+  it("anúncio limpo passa", () => {
+    expect(anuncioVazaOrigem(bom, 59990)).toBe(false);
+  });
+
+  it("barra o preço de origem, escrito com ou sem ponto", () => {
+    expect(anuncioVazaOrigem(bom + "\nVENDA: R$ 59.990", 59990)).toBe(true);
+    expect(anuncioVazaOrigem(bom + "\nrepasse 59990", 59990)).toBe(true);
+    expect(anuncioVazaOrigem(bom + "\nKm 159.990", 59990)).toBe(false);
+  });
+
+  it("barra celular e link de WhatsApp", () => {
+    expect(anuncioVazaOrigem(bom + "\nDouglas 11 94775-1605", 59990)).toBe(true);
+    expect(anuncioVazaOrigem(bom + "\n11947751605", 59990)).toBe(true);
+    expect(anuncioVazaOrigem(bom + "\nhttps://wa.me/5511900000000", 59990)).toBe(true);
+    expect(anuncioVazaOrigem("Ano 2016/2016 · 148.000 km · R$ 71.990", 59990)).toBe(false);
   });
 });

@@ -239,6 +239,28 @@ export async function previewRepasse(
   };
 }
 
+/**
+ * Anúncio pronto de um carro do repasse com uma margem FIXA (grupo de encomenda dos vendedores).
+ * Mesmas regras do post da comunidade (sem origem, sem contato, sem preço original). Não envia nem
+ * grava. O preço de origem é o já catalogado (o mesmo que o gestor vê), não o que a IA releu.
+ */
+export async function anuncioRepasse(
+  sb: Sb,
+  args: { configId: string; sourceText: string; precoOrigem: number; margem: number; tenantId?: string | null },
+): Promise<{ post: string; precoFinal: number } | null> {
+  const texto = (args.sourceText || "").trim();
+  if (!texto || !(args.precoOrigem > 0)) return null;
+  const { data: config } = await sb.from("repasse_relay_config").select("*").eq("id", args.configId).maybeSingle();
+  if (!config) return null;
+  const anthropicKey = await getIntegrationKey(sb, "ANTHROPIC_API_KEY", config.tenant_id ?? args.tenantId);
+  if (!anthropicKey) return null;
+  const t = await transform(anthropicKey, config as RelayConfig, texto);
+  t.precoOriginal = args.precoOrigem;
+  const r = render({ ...(config as RelayConfig), margin: args.margem, margin_tiers: null }, t);
+  if (r.final == null || !r.post) return null;
+  return { post: r.post, precoFinal: r.final };
+}
+
 async function relayOne(sb: Sb, config: RelayConfig, input: RelayInput): Promise<void> {
   const text = (input.text || "").trim();
 
