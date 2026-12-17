@@ -2,7 +2,8 @@
 // ENCOMENDAS — regras de casamento (puras, sem rede nem banco: testáveis no vitest)
 //
 // - titleMatches: o modelo pedido bate com o título de um carro (palavra inteira,
-//   sem acento, e pelo som: "tanque" acha "Tank", "corola" acha "Corolla").
+//   sem acento, sem hífen/espaço e pelo som: "tanque" acha "Tank", "corola" acha "Corolla",
+//   "HRV" acha "HR-V", "HB 20" acha "HB20").
 // - matchRepasse: ofertas dos grupos de repasse que servem pra um pedido. Só devolve
 //   Ref., título e o PREÇO FINAL (já com a margem da regra por faixa) — nunca o grupo,
 //   quem postou nem o preço de origem.
@@ -22,6 +23,8 @@ export interface RepassePost {
   modelo: string | null;
   preco_final: number | string | null;
   created_at: string;
+  /** Anúncio original. Só entra na comparação (a versão — "Touring", "Premier" — costuma estar só aqui); nunca sai na oferta. */
+  source_text?: string | null;
 }
 
 export interface RepasseOferta {
@@ -58,14 +61,60 @@ export function modelWords(modelo: string | null | undefined): string[] {
   return splitWords(String(modelo ?? "")).filter((t) => t.length >= 2 && !/^(19|20)\d{2}$/.test(t));
 }
 
-/** Cada palavra do modelo pedido aparece inteira no título (direto ou pelo som). */
+const semHifen = (w: string): string => w.replace(/-/g, "");
+
+/**
+ * Formas de comparar as palavras de um título: cada palavra (sem hífen e pelo som) e as vizinhas
+ * coladas, pra "HB 20" achar "HB20", "HRV" achar "HR-V" e "T Cross" achar "T-Cross".
+ */
+function formas(texto: string | null | undefined): Set<string> {
+  const ws = splitWords(String(texto ?? "")).map(semHifen).filter(Boolean);
+  const out = new Set<string>();
+  for (let i = 0; i < ws.length; i++) {
+    out.add(ws[i]); out.add(foldSound(ws[i]));
+    if (i + 1 < ws.length) { const j = ws[i] + ws[i + 1]; out.add(j); out.add(foldSound(j)); }
+  }
+  return out;
+}
+
+/** Palavras do pedido que NÃO estão no título (comparação por palavra inteira, sem hífen e pelo som). */
+function faltando(pedidas: string[], f: Set<string>): string[] {
+  return pedidas.filter((w) => { const x = semHifen(w); return !(f.has(x) || f.has(foldSound(x))); });
+}
+
+/** O modelo escrito tudo junto ("HB 20" → "hb20", "T Cross" → "tcross"), quando é curto o bastante pra ser um nome só. */
+function modeloColado(modelo: string | null | undefined): string | null {
+  const ws = splitWords(String(modelo ?? "")).map(semHifen).filter((t) => t && !/^(19|20)\d{2}$/.test(t));
+  if (ws.length < 2 || ws.length > 3) return null;
+  const junto = ws.join("");
+  return junto.length >= 3 && junto.length <= 10 ? junto : null;
+}
+
+/** Cada palavra do modelo pedido aparece inteira no título (direto, sem hífen/espaço ou pelo som). */
 export function titleMatches(modelo: string | null | undefined, titulo: string | null | undefined): boolean {
   const pedidas = modelWords(modelo);
   if (pedidas.length === 0) return false;
-  const doCarro = splitWords(String(titulo ?? ""));
-  if (doCarro.length === 0) return false;
-  const doCarroSom = doCarro.map(foldSound);
-  return pedidas.every((w) => doCarro.includes(w) || doCarroSom.includes(foldSound(w)));
+  const f = formas(titulo);
+  if (f.size === 0) return false;
+  if (faltando(pedidas, f).length === 0) return true;
+  const colado = modeloColado(modelo);
+  return colado != null && (f.has(colado) || f.has(foldSound(colado)));
+}
+
+/**
+ * Oferta de repasse × pedido. O título do repasse é só "marca modelo ano"; a versão ("Touring",
+ * "Premier") fica no anúncio. Então: o carro tem que ser reconhecido pelo TÍTULO (pelo menos uma
+ * palavra do pedido) e o que faltar pode estar no anúncio. Assim "aceito troca por Civic" no anúncio
+ * de um Corolla não vira oferta de Civic.
+ */
+export function repasseMatches(modelo: string | null | undefined, titulo: string | null | undefined, anuncio?: string | null): boolean {
+  if (titleMatches(modelo, titulo)) return true;
+  const pedidas = modelWords(modelo);
+  if (pedidas.length < 2 || !anuncio) return false;
+  const noTitulo = formas(titulo);
+  const resto = faltando(pedidas, noTitulo);
+  if (resto.length === pedidas.length) return false; // nada do pedido no título: não é esse carro
+  return faltando(resto, formas(anuncio)).length === 0;
 }
 
 /** Ano de 4 dígitos citado num texto ("GWM Tank 300 2024" → 2024). Com dois, fica o maior (ano modelo). */
@@ -100,7 +149,7 @@ export function matchRepasse(
     const preco = num(p.preco_final);
     if (!ref || preco == null || !p.modelo) continue; // sem Ref. ou sem preço final não é oferta mostrável
     if (ignorar.has(ref) || vistos.has(ref)) continue;
-    if (!titleMatches(pedido.modelo, p.modelo)) continue;
+    if (!repasseMatches(pedido.modelo, p.modelo, p.source_text)) continue;
     const ano = yearFrom(p.modelo);
     if (ano != null) {
       if (pedido.anoMin != null && ano < pedido.anoMin - tol) continue;
