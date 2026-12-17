@@ -12,6 +12,7 @@
 //       2) por último, a opção de REPASSE — só Ref. + preço final (margem pela regra por
 //          faixa do Repasse Relay). Nunca o grupo, quem postou nem o preço de origem; o
 //          vendedor fala com o gestor antes de oferecer.
+// Repasse: primeiro o que está na comunidade Abaixo da Tabela, e só ofertas de até 5 dias.
 // De hora em hora (função encomendas-recheck) os pedidos abertos são repassados contra o
 // estoque e o repasse; quando o carro chega, o aviso sai NO GRUPO citando o pedido.
 //
@@ -23,7 +24,8 @@
 import { getIntegrationKey } from "./config.ts";
 import { uazapiTargetAllowed } from "./wa-policy.ts";
 import {
-  matchRepasse,
+  janelaRepasseDias,
+  matchRepassePrioridade,
   pickSimilares,
   titleMatches,
   type RepasseOferta,
@@ -522,8 +524,10 @@ async function buscarSimilares(sb: Sb, cfg: GrupoConfig, p: Pedido, precoRepasse
 }
 
 /**
- * Ofertas dos grupos de repasse marcados pra busca, dos últimos N dias (repostadas na comunidade ou só catalogadas). Lê só Ref., modelo e
- * PREÇO FINAL (já com a margem por faixa aplicada na hora do post) — o que sai daqui pode ir pro grupo.
+ * Ofertas de repasse pro pedido. Primeiro o que foi postado na comunidade Abaixo da Tabela; se sobrar
+ * lugar, os carros dos grupos "só busca". Só entram ofertas de até 5 dias (mais velha que isso o carro
+ * pode já ter sido vendido). Lê só Ref., modelo e PREÇO FINAL (já com a margem por faixa aplicada na
+ * hora do post) — o que sai daqui pode ir pro grupo.
  */
 async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: string[]): Promise<RepasseOferta[]> {
   if (cfg.usar_repasse === false || !cfg.tenant_id) return [];
@@ -532,15 +536,15 @@ async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: s
   const ids = ((configs as { id: string }[] | null) ?? []).map((c) => c.id);
   if (ids.length === 0) return [];
 
-  const dias = Math.max(1, Number(cfg.repasse_dias ?? 7));
+  const dias = janelaRepasseDias(cfg.repasse_dias);
   const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
   const { data: posts } = await sb.from("repasse_relay_posts")
-    .select("ref_code, modelo, preco_final, created_at, source_text")
+    .select("ref_code, modelo, preco_final, created_at, source_text, status")
     .in("config_id", ids).in("status", ["posted", "catalogado"]).gte("created_at", desde)
     .not("ref_code", "is", null).not("preco_final", "is", null)
     .order("created_at", { ascending: false }).limit(1000);
 
-  return matchRepasse(p, (posts as RepassePost[] | null) ?? [], {
+  return matchRepassePrioridade(p, (posts as RepassePost[] | null) ?? [], {
     anoTolerancia: Number(cfg.ano_tolerancia ?? 1),
     precoFolgaPct: Number(cfg.preco_folga_pct ?? 10),
     max: Math.max(1, Number(cfg.max_repasse ?? 2)),

@@ -2,7 +2,9 @@ import { describe, expect, it } from "vitest";
 import { abaDoPedido } from "../encomendaPedidos";
 import {
   foldSound,
+  janelaRepasseDias,
   matchRepasse,
+  matchRepassePrioridade,
   modelWords,
   pickSimilares,
   repasseMatches,
@@ -172,5 +174,34 @@ describe("abaDoPedido (tela Pedidos de clientes)", () => {
     expect(abaDoPedido({ status: "atendido", cliente_avisado_at: "2026-12-15T10:00:00Z" })).toBe("encerrados");
     expect(abaDoPedido({ status: "expirado", cliente_avisado_at: null })).toBe("encerrados");
     expect(abaDoPedido({ status: "ignorado", cliente_avisado_at: null })).toBeNull();
+  });
+});
+
+describe("repasse — Abaixo da Tabela primeiro, até 5 dias", () => {
+  const posts = [
+    { ref_code: "S1-1712-0900", modelo: "Honda Civic 2020", preco_final: 120000, created_at: "2026-12-17T12:00:00Z", status: "catalogado" },
+    { ref_code: "R1-1512-1000", modelo: "Honda Civic 2020", preco_final: 125000, created_at: "2026-12-15T13:00:00Z", status: "posted" },
+    { ref_code: "S1-1612-0900", modelo: "Honda Civic 2021", preco_final: 131000, created_at: "2026-12-16T12:00:00Z", status: "catalogado" },
+    { ref_code: "R1-1412-1000", modelo: "Honda Civic 2019", preco_final: 110000, created_at: "2026-12-14T13:00:00Z", status: "posted" },
+  ];
+  const civic = { modelo: "Civic", anoMin: null, anoMax: null, precoMax: null };
+
+  it("o que está na comunidade vem antes, mesmo sendo mais antigo", () => {
+    expect(matchRepassePrioridade(civic, posts, { max: 2 }).map((o) => o.ref)).toEqual(["R1-1512-1000", "R1-1412-1000"]);
+    expect(matchRepassePrioridade(civic, posts, { max: 3 }).map((o) => o.ref)).toEqual(["R1-1512-1000", "R1-1412-1000", "S1-1712-0900"]);
+  });
+
+  it("sem nada na comunidade, usa os grupos só de busca; e respeita as Refs. já avisadas", () => {
+    const soBusca = posts.filter((p) => p.status === "catalogado");
+    expect(matchRepassePrioridade(civic, soBusca, { max: 2 }).map((o) => o.ref)).toEqual(["S1-1712-0900", "S1-1612-0900"]);
+    expect(matchRepassePrioridade(civic, posts, { max: 2, ignorarRefs: ["R1-1512-1000"] }).map((o) => o.ref)).toEqual(["R1-1412-1000", "S1-1712-0900"]);
+  });
+
+  it("a janela nunca passa de 5 dias", () => {
+    expect(janelaRepasseDias(7)).toBe(5);
+    expect(janelaRepasseDias(90)).toBe(5);
+    expect(janelaRepasseDias(3)).toBe(3);
+    expect(janelaRepasseDias(null)).toBe(5);
+    expect(janelaRepasseDias(0)).toBe(5);
   });
 });
