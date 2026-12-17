@@ -9,9 +9,12 @@
 //                    último, a opção de REPASSE quando há (o repasse é consultado sempre);
 //   - NÃO tem      → o pedido fica ABERTO (status sem_carro). Na resposta vão, nesta ordem:
 //       1) carros PARECIDOS do nosso estoque (mesma faixa), pra tentar encaixar o cliente;
-//       2) por último, a opção de REPASSE — só Ref. + preço final (margem pela regra por
-//          faixa do Repasse Relay). Nunca o grupo, quem postou nem o preço de origem; o
-//          vendedor fala com o gestor antes de oferecer.
+//       2) por último, a opção de REPASSE (ver abaixo).
+// REPASSE no grupo de encomenda (17/12/2026): cada oferta sai como ANÚNCIO pronto (foto + texto),
+// já com o preço do vendedor = preço de origem + margem fixa do grupo (encomenda_grupos.repasse_margem,
+// padrão R$ 12 mil, igual pra todo carro). Nunca o grupo de origem, quem postou, o contato nem o preço
+// de origem — isso vai só pro grupo do gestor. O vendedor passa a Ref. pro gestor pra fechar.
+// Carro novo no repasse é casado NA HORA com os pedidos abertos (encomendasNovoRepasse, no webhook).
 // Repasse: primeiro o que está na comunidade Abaixo da Tabela, e só ofertas de até 5 dias.
 // De hora em hora (função encomendas-recheck) os pedidos abertos são repassados contra o
 // estoque e o repasse; quando o carro chega, o aviso sai NO GRUPO citando o pedido.
@@ -23,10 +26,16 @@
 
 import { getIntegrationKey } from "./config.ts";
 import { uazapiTargetAllowed } from "./wa-policy.ts";
+import { anuncioRepasse } from "./repasse.ts";
 import {
+  anuncioVazaOrigem,
   janelaRepasseDias,
+  margemEncomenda,
+  matchRepasse,
   matchRepassePrioridade,
   pickSimilares,
+  precoOrigemDoPost,
+  precoParaEncomenda,
   titleMatches,
   type RepasseOferta,
   type RepassePost,
@@ -70,6 +79,8 @@ interface GrupoConfig {
   max_similares?: number | null;
   validade_dias?: number | null;
   estoque_dealership_id?: string | null;
+  /** Margem fixa (R$) sobre o preço de origem do repasse, pro preço que o vendedor vê. Nulo = padrão (R$ 12 mil). */
+  repasse_margem?: number | string | null;
   /** Grupo só do gestor: recebe a ORIGEM de cada oferta de repasse (grupo, quem postou, preço original, anúncio). */
   gestor_group_jid?: string | null;
   gestor_group_name?: string | null;
@@ -156,11 +167,12 @@ async function processar(sb: Sb, cfg: GrupoConfig, input: EncomendaInput, text: 
       await registrar(sb, cfg, input, text, pedido, { status: "sem_resposta", carros, erro: "limite de respostas por hora" });
       return;
     }
-    const resposta = montarResposta(input.senderName, pedido, carros, repasse);
+    const resposta = montarResposta(input.senderName, pedido, carros, repasse.length);
     await enviarNoGrupo(sb, cfg, resposta, input.messageId, true);
     await registrar(sb, cfg, input, text, pedido, {
       status: "respondido", carros, repasse_ofertas: repasse, resposta, respondido_at: new Date().toISOString(),
     });
+    await enviarOfertasRepasse(sb, cfg, pedido, repasse, input.messageId);
     await avisarGestor(sb, cfg, pedido, input.senderName, repasse);
     console.log(`[encomendas] respondido: ${pedido.modelo} → ${carros.length} carro(s), ${repasse.length} de repasse`);
     return;
@@ -184,10 +196,11 @@ async function processar(sb: Sb, cfg: GrupoConfig, input: EncomendaInput, text: 
   await registrar(sb, cfg, input, text, pedido, aberto);
 
   if (!(await dentroDoLimite(sb, cfg))) return;
-  const resposta = montarRespostaAberto(input.senderName, pedido, similares, repasse);
+  const resposta = montarRespostaAberto(input.senderName, pedido, similares, repasse.length);
   try {
     await enviarNoGrupo(sb, cfg, resposta, input.messageId, similares.length > 0);
     await registrar(sb, cfg, input, text, pedido, { ...aberto, resposta, respondido_at: new Date().toISOString() });
+    await enviarOfertasRepasse(sb, cfg, pedido, repasse, input.messageId);
     await avisarGestor(sb, cfg, pedido, input.senderName, repasse);
   } catch (e) {
     console.warn("[encomendas] pedido aberto gravado, resposta não saiu:", (e as Error).message);
@@ -246,14 +259,14 @@ export async function recheckEncomendas(sb: Sb): Promise<RecheckResult> {
           continue;
         }
 
-        // b) apareceu oferta NOVA de repasse → avisa (uma vez por Ref.) e o pedido segue aberto
+        // b) apareceu oferta NOVA de repasse (ou o preço de uma já mostrada mudou) → avisa e o pedido segue aberto
         const jaMostradas: RepasseOferta[] = Array.isArray(row.repasse_ofertas) ? row.repasse_ofertas : [];
-        const novas = await buscarRepasse(sb, cfg, pedido, jaMostradas.map((o) => o.ref));
+        const novas = await buscarRepasse(sb, cfg, pedido, jaMostradas);
         if (novas.length > 0 && podeAvisar) {
-          const resposta = montarAvisoRepasse(row.member_name, pedido, novas);
-          await enviarNoGrupo(sb, cfg, resposta, replyId, false);
+          await enviarOfertasRepasse(sb, cfg, pedido, novas, replyId, row.member_name);
           await sb.from("encomenda_pedidos").update({
-            repasse_ofertas: [...jaMostradas, ...novas].slice(-20), verificado_at: verificado, erro: null,
+            repasse_ofertas: [...jaMostradas.filter((o) => !novas.some((n) => n.ref === o.ref)), ...novas].slice(-20),
+            verificado_at: verificado, erro: null,
           }).eq("id", row.id);
           await avisarGestor(sb, cfg, pedido, row.member_name, novas);
           avisos++; out.repasse++;
@@ -268,6 +281,69 @@ export async function recheckEncomendas(sb: Sb): Promise<RecheckResult> {
     }
   }
   return out;
+}
+
+// ─── Carro novo no repasse × pedidos abertos (na hora, chamado pelo webhook) ─────────────
+
+const NOVO_REPASSE_MAX_AVISOS = 5; // pedidos avisados por carro que entra
+
+/**
+ * Um carro acabou de entrar por um grupo de repasse (postado na comunidade ou catalogado). Se serve
+ * pra algum pedido ABERTO, o anúncio sai no grupo de encomenda citando o pedido — sem esperar a
+ * rodada de hora em hora. Best-effort: nunca derruba o webhook.
+ */
+export async function encomendasNovoRepasse(sb: Sb, input: { instanceId: string; messageId: string }): Promise<number> {
+  let avisados = 0;
+  try {
+    const { data: post } = await sb.from("repasse_relay_posts")
+      .select("tenant_id, config_id, ref_code, modelo, preco_final, preco_original, margem, created_at, source_text, status")
+      .eq("instance_id", input.instanceId).eq("source_message_id", input.messageId)
+      .in("status", ["posted", "catalogado"]).not("ref_code", "is", null).maybeSingle();
+    if (!post?.tenant_id || !post.modelo) return 0;
+    const { data: origem } = await sb.from("repasse_relay_config").select("usar_na_busca").eq("id", post.config_id).maybeSingle();
+    if (origem?.usar_na_busca === false) return 0;
+
+    const { data: grupos } = await sb.from("encomenda_grupos").select("*").eq("tenant_id", post.tenant_id).eq("active", true);
+    for (const cfg of (grupos as GrupoConfig[] | null) ?? []) {
+      if (cfg.usar_repasse === false) continue;
+      const preco = precoParaEncomenda(post as RepassePost, margemEncomenda(cfg.repasse_margem));
+      if (preco == null) continue;
+      const doGrupo: RepassePost = { ...(post as RepassePost), preco_final: preco };
+
+      const { data: abertos } = await sb.from("encomenda_pedidos")
+        .select("id, source_message_id, member_name, cliente_nome, marca, modelo, ano_min, ano_max, preco_max, cambio, repasse_ofertas")
+        .eq("grupo_id", cfg.id).eq("status", "sem_carro").order("created_at", { ascending: false }).limit(200);
+      // deno-lint-ignore no-explicit-any
+      for (const row of (abertos as any[] | null) ?? []) {
+        if (avisados >= NOVO_REPASSE_MAX_AVISOS) return avisados;
+        const jaMostradas: RepasseOferta[] = Array.isArray(row.repasse_ofertas) ? row.repasse_ofertas : [];
+        const pedido: Pedido = {
+          isPedido: true, cliente: row.cliente_nome ?? null, marca: row.marca ?? null, modelo: row.modelo ?? null,
+          anoMin: row.ano_min ?? null, anoMax: row.ano_max ?? null,
+          precoMax: row.preco_max != null ? Number(row.preco_max) : null, cambio: row.cambio ?? null, observacao: null,
+        };
+        const novas = matchRepasse(pedido, [doGrupo], {
+          anoTolerancia: Number(cfg.ano_tolerancia ?? 1), precoFolgaPct: Number(cfg.preco_folga_pct ?? 10),
+          max: 1, ignorarRefs: jaMostradas.map((o) => o.ref),
+        });
+        if (novas.length === 0) continue;
+        if (!(await dentroDoLimite(sb, cfg))) break;
+        const replyId = String(row.source_message_id || "").startsWith("tela-") ? null : row.source_message_id;
+        const agora = new Date().toISOString();
+        // grava antes de enviar: se o webhook chegar repetido, a Ref. já está marcada e não sai duas vezes
+        await sb.from("encomenda_pedidos").update({
+          repasse_ofertas: [...jaMostradas, ...novas].slice(-20), verificado_at: agora, erro: null,
+        }).eq("id", row.id);
+        await enviarOfertasRepasse(sb, cfg, pedido, novas, replyId, row.member_name);
+        await avisarGestor(sb, cfg, pedido, row.member_name, novas);
+        avisados++;
+      }
+    }
+    if (avisados > 0) console.log(`[encomendas] carro novo no repasse (${post.ref_code}) → ${avisados} pedido(s) avisado(s)`);
+  } catch (e) {
+    console.warn("[encomendas] carro novo no repasse falhou:", (e as Error).message);
+  }
+  return avisados;
 }
 
 // ─── Envio (só grupo) e freio ────────────────────────────────────────────────────────────
@@ -301,6 +377,87 @@ async function enviarNoGrupo(sb: Sb, cfg: GrupoConfig, texto: string, replyId: s
     body: JSON.stringify({ number: cfg.group_jid, text: texto, ...(replyId ? { replyid: replyId } : {}), linkPreview }),
   });
   if (!res.ok) throw new Error(`UAZAPI ${res.status}: ${(await res.text()).slice(0, 200)}`);
+}
+
+/** Link da foto do anúncio (quando a origem foi imagem, ou a foto usada no post da comunidade). */
+// deno-lint-ignore no-explicit-any
+async function fotoDoPost(apiUrl: string, token: string, post: any): Promise<string | null> {
+  const fotoId = /image/i.test(String(post?.message_type || "")) ? post?.source_message_id : post?.photo_message_id;
+  if (!fotoId) return null;
+  const dl = await fetch(`${apiUrl}/message/download`, {
+    method: "POST", headers: { "Content-Type": "application/json", token }, body: JSON.stringify({ id: fotoId, return_link: true }),
+  }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
+  return dl?.fileURL || dl?.FileURL || dl?.url || dl?.link || dl?.download_url || null;
+}
+
+/**
+ * Posta NO GRUPO DE ENCOMENDA cada oferta de repasse como anúncio pronto (foto + texto), já com o preço
+ * do vendedor (origem + margem do grupo) e a Ref. Se o anúncio não puder ser montado (IA fora, texto
+ * deixando escapar a origem), a oferta sai na linha curta: título · preço · Ref. Best-effort.
+ */
+async function enviarOfertasRepasse(
+  sb: Sb, cfg: GrupoConfig, p: Pedido, ofertas: RepasseOferta[], replyId: string | null, nome?: string | null,
+): Promise<void> {
+  if (ofertas.length === 0 || !cfg.tenant_id) return;
+  const curtas: RepasseOferta[] = [];
+  try {
+    const { data: inst } = await sb.from("whatsapp_instances")
+      .select("id, api_url, api_key, provider, group_only").eq("id", cfg.instance_id).single();
+    const apiUrl = String(inst?.api_url || "").replace(/\/$/, "");
+    if (!inst || !apiUrl || !inst.api_key) throw new Error("instância sem credenciais UAZAPI");
+    const { data: posts } = await sb.from("repasse_relay_posts")
+      .select("ref_code, config_id, preco_final, preco_original, margem, source_text, created_at, modelo, source_message_id, message_type, photo_message_id")
+      .eq("tenant_id", cfg.tenant_id).in("ref_code", ofertas.map((o) => o.ref));
+
+    for (const o of ofertas) {
+      try {
+        // deno-lint-ignore no-explicit-any
+        const post = ((posts as any[] | null) ?? []).find((x) => x.ref_code === o.ref);
+        const origem = post ? precoOrigemDoPost(post as RepassePost) : null;
+        if (!post || origem == null) { curtas.push(o); continue; }
+        const an = await anuncioRepasse(sb, {
+          configId: post.config_id, sourceText: String(post.source_text || ""), precoOrigem: origem,
+          margem: o.preco - origem, tenantId: cfg.tenant_id,
+        });
+        if (!an || an.precoFinal !== o.preco || anuncioVazaOrigem(an.post, origem)) { curtas.push(o); continue; }
+
+        const texto = montarAnuncioRepasse(nome, p, o, an.post);
+        // Regra inviolável: UAZAPI só fala em grupo/canal
+        const ok = await uazapiTargetAllowed(
+          sb, { id: inst.id, provider: inst.provider, group_only: inst.group_only }, cfg.group_jid, "encomendas-repasse", texto,
+        );
+        if (!ok) throw new Error("política bloqueou o alvo (não é grupo/canal)");
+
+        const cita = replyId ? { replyid: replyId } : {};
+        const foto = await fotoDoPost(apiUrl, inst.api_key, post);
+        let enviado = false;
+        if (foto) {
+          const res = await fetch(`${apiUrl}/send/media`, {
+            method: "POST", headers: { "Content-Type": "application/json", token: inst.api_key },
+            body: JSON.stringify({ number: cfg.group_jid, type: "image", file: foto, text: texto, ...cita }),
+          });
+          enviado = res.ok;
+        }
+        if (!enviado) {
+          const res = await fetch(`${apiUrl}/send/text`, {
+            method: "POST", headers: { "Content-Type": "application/json", token: inst.api_key },
+            body: JSON.stringify({ number: cfg.group_jid, text: texto, linkPreview: false, ...cita }),
+          });
+          if (!res.ok) throw new Error(`UAZAPI ${res.status}`);
+        }
+      } catch (e) {
+        console.warn("[encomendas] anúncio de repasse não saiu, vai na linha curta:", o.ref, (e as Error).message);
+        curtas.push(o);
+      }
+    }
+  } catch (e) {
+    console.warn("[encomendas] ofertas de repasse:", (e as Error).message);
+    for (const o of ofertas) if (!curtas.includes(o)) curtas.push(o);
+  }
+  if (curtas.length > 0) {
+    try { await enviarNoGrupo(sb, cfg, montarAvisoRepasse(nome ?? null, p, curtas), replyId, false); }
+    catch (e) { console.warn("[encomendas] aviso curto de repasse não saiu:", (e as Error).message); }
+  }
 }
 
 // ─── Grupo do gestor: a origem de cada oferta de repasse (só o gestor vê) ────────────────
@@ -351,22 +508,20 @@ async function avisarGestor(sb: Sb, cfg: GrupoConfig, p: Pedido, vendedor: strin
       if (!post) continue;
       // deno-lint-ignore no-explicit-any
       const g = ((configs as any[] | null) ?? []).find((c) => c.id === post.config_id);
+      const precoOrigem = precoOrigemDoPost(post as RepassePost);
       const cabeca = montarAvisoGestor(p, vendedor, o, {
         grupo: g?.source_group_name ?? null, codigo: g?.code ?? null, quem: post.sender ?? null, quando: dataHora(post.created_at),
-        precoOrigem: post.preco_original != null ? Number(post.preco_original) : null, margem: post.margem != null ? Number(post.margem) : null,
+        // a margem mostrada é a DESTE grupo (preço do vendedor − origem), não a da comunidade
+        precoOrigem, margem: precoOrigem != null ? o.preco - precoOrigem : null,
       });
       const anuncio = String(post.source_text || "").trim();
       const ok = await uazapiTargetAllowed(sb, { id: inst.id, provider: inst.provider, group_only: inst.group_only }, jid, "encomendas-gestor", cabeca);
       if (!ok) return;
 
       // com a foto do anúncio quando a origem foi imagem (legenda mais curta); senão, texto
-      const fotoId = /image/i.test(String(post.message_type || "")) ? post.source_message_id : post.photo_message_id;
       let enviado = false;
-      if (fotoId) {
-        const dl = await fetch(`${apiUrl}/message/download`, {
-          method: "POST", headers: { "Content-Type": "application/json", token: inst.api_key }, body: JSON.stringify({ id: fotoId, return_link: true }),
-        }).then((r) => (r.ok ? r.json() : null)).catch(() => null);
-        const link = dl?.fileURL || dl?.FileURL || dl?.url || dl?.link || dl?.download_url || null;
+      {
+        const link = await fotoDoPost(apiUrl, inst.api_key, post);
         if (link) {
           const res = await fetch(`${apiUrl}/send/media`, {
             method: "POST", headers: { "Content-Type": "application/json", token: inst.api_key },
@@ -529,7 +684,7 @@ async function buscarSimilares(sb: Sb, cfg: GrupoConfig, p: Pedido, precoRepasse
  * pode já ter sido vendido). Lê só Ref., modelo e PREÇO FINAL (já com a margem por faixa aplicada na
  * hora do post) — o que sai daqui pode ir pro grupo.
  */
-async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: string[]): Promise<RepasseOferta[]> {
+async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, jaMostradas: RepasseOferta[]): Promise<RepasseOferta[]> {
   if (cfg.usar_repasse === false || !cfg.tenant_id) return [];
   const { data: configs } = await sb.from("repasse_relay_config")
     .select("id").eq("tenant_id", cfg.tenant_id).eq("usar_na_busca", true);
@@ -539,16 +694,23 @@ async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: s
   const dias = janelaRepasseDias(cfg.repasse_dias);
   const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
   const { data: posts } = await sb.from("repasse_relay_posts")
-    .select("ref_code, modelo, preco_final, created_at, source_text, status")
+    .select("ref_code, modelo, preco_final, preco_original, margem, created_at, source_text, status")
     .in("config_id", ids).in("status", ["posted", "catalogado"]).gte("created_at", desde)
     .not("ref_code", "is", null).not("preco_final", "is", null)
     .order("created_at", { ascending: false }).limit(1000);
 
-  return matchRepassePrioridade(p, (posts as RepassePost[] | null) ?? [], {
+  // O preço que entra na conta (teto do cliente) e sai na oferta é o do vendedor: origem + margem do grupo.
+  const margem = margemEncomenda(cfg.repasse_margem);
+  // Oferta já mostrada só é pulada se o preço continua o mesmo: preço mudou, o vendedor é avisado de novo.
+  const mostrado = new Map(jaMostradas.map((o) => [o.ref, Number(o.preco)]));
+  const comPreco = ((posts as RepassePost[] | null) ?? [])
+    .map((x) => ({ ...x, preco_final: precoParaEncomenda(x, margem) }))
+    .filter((x) => x.preco_final != null && mostrado.get(String(x.ref_code ?? "").trim()) !== x.preco_final);
+
+  return matchRepassePrioridade(p, comPreco, {
     anoTolerancia: Number(cfg.ano_tolerancia ?? 1),
     precoFolgaPct: Number(cfg.preco_folga_pct ?? 10),
     max: Math.max(1, Number(cfg.max_repasse ?? 2)),
-    ignorarRefs,
   });
 }
 
@@ -585,21 +747,22 @@ function linhasRepasse(ofertas: RepasseOferta[]): string {
 
 const AVISO_GESTOR = "fale com o gestor antes de oferecer";
 
-function montarResposta(nome: string | undefined, p: Pedido, carros: Carro[], repasse: RepasseOferta[] = []): string {
+const TEM_REPASSE = (n: number) => (n > 0 ? `\n\n📦 Achei também no repasse: ${n === 1 ? "o anúncio vem" : "os anúncios vêm"} logo abaixo.` : "");
+
+function montarResposta(nome: string | undefined, p: Pedido, carros: Carro[], repasse = 0): string {
   const um = carros.length === 1;
   return (
     `🔎 ${quemFala(nome)}${um ? "encontrei no" : `encontrei ${carros.length} opções no`} *totexmotors.com* pro seu pedido de *${p.modelo}*:\n\n` +
     linhasCarros(carros) +
-    (repasse.length > 0 ? `\n\n📦 Também tem no repasse (${AVISO_GESTOR}):\n${linhasRepasse(repasse)}` : "") +
+    TEM_REPASSE(repasse) +
     `\n\nQuer ver de perto ou fazer uma simulação? É só responder aqui.`
   );
 }
 
-function montarRespostaAberto(nome: string | undefined, p: Pedido, similares: Carro[], repasse: RepasseOferta[]): string {
+function montarRespostaAberto(nome: string | undefined, p: Pedido, similares: Carro[], repasse = 0): string {
   let t = `📝 ${quemFala(nome)}não achei *${p.modelo}* no estoque agora. Pedido guardado${doCliente(p)}: aviso aqui quando entrar.`;
   if (similares.length > 0) t += `\n\nNo nosso estoque, na mesma faixa:\n\n${linhasCarros(similares)}`;
-  if (repasse.length > 0) t += `\n\n📦 Opção de repasse (${AVISO_GESTOR}):\n${linhasRepasse(repasse)}`;
-  return t;
+  return t + TEM_REPASSE(repasse);
 }
 
 function montarAvisoChegou(nome: string | null, p: Pedido, carros: Carro[]): string {
@@ -614,6 +777,15 @@ function montarAvisoRepasse(nome: string | null, p: Pedido, ofertas: RepasseOfer
   return (
     `📦 ${quemFala(nome)}apareceu opção de repasse pro pedido de *${p.modelo}*${doCliente(p)} (${AVISO_GESTOR}):\n` +
     linhasRepasse(ofertas)
+  );
+}
+
+/** Anúncio de repasse no grupo de encomenda: o texto já vem com o preço do vendedor; aqui entram o pedido e a Ref. */
+function montarAnuncioRepasse(nome: string | null | undefined, p: Pedido, o: RepasseOferta, post: string): string {
+  return (
+    `📦 ${quemFala(nome)}opção de repasse pro pedido de *${p.modelo}*${doCliente(p)}:\n\n` +
+    post.trim() +
+    `\n\nRef. ${o.ref}\nInteressou? Passe a Ref. pro gestor.`
   );
 }
 

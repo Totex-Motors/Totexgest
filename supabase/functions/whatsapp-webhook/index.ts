@@ -11,7 +11,7 @@ import { tryHandleViaAgentPlatform } from "./agent-platform.ts";
 import { uazapiTargetAllowed } from "../_shared/wa-policy.ts";
 import { maybeRelayRepasse } from "../_shared/repasse.ts";
 import { maybeCaptureDemand } from "../_shared/community.ts";
-import { maybeHandleEncomenda } from "../_shared/encomendas.ts";
+import { encomendasNovoRepasse, maybeHandleEncomenda } from "../_shared/encomendas.ts";
 import { maybeBrainReply } from "../_shared/cerebro-bot.ts";
 
 const corsHeaders = {
@@ -283,7 +283,12 @@ async function handleIncomingMessage(
       messageType: (payload.messageType || payload.content?.type || 'text'),
       senderName: pushName,
     }).catch((e) => { console.error('[repasse-relay] hook erro:', e); return false; });
-    if (relayed) return;
+    if (relayed) {
+      // Carro novo no repasse: se serve pra um pedido aberto, o anúncio sai no grupo de encomenda na hora.
+      await encomendasNovoRepasse(supabase, { instanceId, messageId })
+        .catch((e) => { console.error('[encomendas] carro novo no repasse:', e); });
+      return;
+    }
   }
 
   // ── Comunidade: captura de demanda durante uma Janela de Oportunidade aberta ──

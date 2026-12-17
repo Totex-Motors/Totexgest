@@ -23,6 +23,9 @@ export interface RepassePost {
   modelo: string | null;
   preco_final: number | string | null;
   created_at: string;
+  /** Preço pedido no grupo de origem e a margem aplicada no post da comunidade (só pra conta; nunca saem na oferta). */
+  preco_original?: number | string | null;
+  margem?: number | string | null;
   /** "posted" = repostado na comunidade Abaixo da Tabela; "catalogado" = grupo só de busca. */
   status?: string | null;
   /** Anúncio original. Só entra na comparação (a versão — "Touring", "Premier" — costuma estar só aqui); nunca sai na oferta. */
@@ -172,6 +175,45 @@ export const REPASSE_MAX_DIAS = 5;
 export function janelaRepasseDias(doGrupo: number | null | undefined): number {
   const n = Number(doGrupo);
   return Math.min(REPASSE_MAX_DIAS, Number.isFinite(n) && n >= 1 ? Math.floor(n) : REPASSE_MAX_DIAS);
+}
+
+/** Margem do grupo de encomenda sobre o preço de origem do repasse, igual pra todo carro (Marco, 17/12/2026). */
+export const MARGEM_ENCOMENDA_PADRAO = 12000;
+
+export function margemEncomenda(doGrupo: number | string | null | undefined): number {
+  const n = Number(doGrupo);
+  return doGrupo != null && doGrupo !== "" && Number.isFinite(n) && n >= 0 ? n : MARGEM_ENCOMENDA_PADRAO;
+}
+
+/** Preço de origem do post: o gravado; sem ele, o preço da comunidade menos a margem de lá. */
+export function precoOrigemDoPost(p: RepassePost): number | null {
+  const orig = num(p.preco_original);
+  if (orig != null) return orig;
+  const final = num(p.preco_final);
+  if (final == null) return null;
+  const m = Number(p.margem);
+  return Number.isFinite(m) && m >= 0 && final - m > 0 ? final - m : null;
+}
+
+/** Preço que o vendedor vê no grupo de encomenda: origem + margem do grupo. Sem preço de origem, não há oferta. */
+export function precoParaEncomenda(p: RepassePost, margem: number): number | null {
+  const orig = precoOrigemDoPost(p);
+  return orig != null ? orig + margem : null;
+}
+
+/**
+ * Trava do anúncio que vai pro grupo de encomenda: true = o texto deixa escapar a origem
+ * (o preço de origem ou um celular/link de contato) e NÃO pode ser postado.
+ */
+export function anuncioVazaOrigem(post: string, precoOrigem: number | null): boolean {
+  const t = String(post ?? "");
+  if (/wa\.me\/|api\.whatsapp\.com/i.test(t)) return true;
+  if (/(?<!\d)(?:55)?(?:\(?\d{2}\)?[\s-]?)?9\d{4}[-\s]?\d{4}(?!\d)/.test(t)) return true; // celular, com ou sem DDD
+  if (precoOrigem != null && precoOrigem > 0) {
+    const semPonto = t.replace(/(\d)\.(?=\d{3}(?!\d))/g, "$1");
+    if (new RegExp(`(?<!\\d)${Math.round(precoOrigem)}(?!\\d)`).test(semPonto)) return true;
+  }
+  return false;
 }
 
 /**
