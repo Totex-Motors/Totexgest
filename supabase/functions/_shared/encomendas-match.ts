@@ -23,6 +23,8 @@ export interface RepassePost {
   modelo: string | null;
   preco_final: number | string | null;
   created_at: string;
+  /** "posted" = repostado na comunidade Abaixo da Tabela; "catalogado" = grupo só de busca. */
+  status?: string | null;
   /** Anúncio original. Só entra na comparação (a versão — "Touring", "Premier" — costuma estar só aqui); nunca sai na oferta. */
   source_text?: string | null;
 }
@@ -161,6 +163,35 @@ export function matchRepasse(
     if (out.length >= Math.max(1, opts.max ?? 2)) break;
   }
   return out;
+}
+
+/** Oferta de repasse vale no máximo isto: mais velha que 5 dias, o carro pode já ter sido vendido (Marco, 17/12/2026). */
+export const REPASSE_MAX_DIAS = 5;
+
+/** Janela da busca no repasse, em dias: a do grupo de encomenda, nunca acima de REPASSE_MAX_DIAS. */
+export function janelaRepasseDias(doGrupo: number | null | undefined): number {
+  const n = Number(doGrupo);
+  return Math.min(REPASSE_MAX_DIAS, Number.isFinite(n) && n >= 1 ? Math.floor(n) : REPASSE_MAX_DIAS);
+}
+
+/**
+ * Primeiro o que foi postado na comunidade Abaixo da Tabela (status "posted"); só se sobrar lugar
+ * entram os carros dos grupos "só busca" (catalogados). Dentro de cada parte, mais recente primeiro.
+ */
+export function matchRepassePrioridade(
+  pedido: PedidoMatch,
+  posts: RepassePost[],
+  opts: { anoTolerancia?: number; precoFolgaPct?: number; max?: number; ignorarRefs?: string[] } = {},
+): RepasseOferta[] {
+  const max = Math.max(1, opts.max ?? 2);
+  const naComunidade = matchRepasse(pedido, posts.filter((p) => p.status === "posted"), { ...opts, max });
+  if (naComunidade.length >= max) return naComunidade;
+  const resto = matchRepasse(pedido, posts.filter((p) => p.status !== "posted"), {
+    ...opts,
+    max: max - naComunidade.length,
+    ignorarRefs: [...(opts.ignorarRefs ?? []), ...naComunidade.map((o) => o.ref)],
+  });
+  return [...naComunidade, ...resto];
 }
 
 /**
