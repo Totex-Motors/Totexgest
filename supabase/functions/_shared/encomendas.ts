@@ -5,7 +5,8 @@
 // Se for um PEDIDO de carro ("procuro Onix 2020 a 2022 até 70 mil", "Antônio quer um GWM
 // Tank"), a IA extrai cliente, marca, modelo, faixa de ano e preço; o sistema busca no
 // marketplace totexmotors.com (API pública) e:
-//   - TEM o carro  → responde NO GRUPO citando o pedido, com o link de cada carro;
+//   - TEM o carro  → responde NO GRUPO citando o pedido, com o link de cada carro e, por
+//                    último, a opção de REPASSE quando há (o repasse é consultado sempre);
 //   - NÃO tem      → o pedido fica ABERTO (status sem_carro). Na resposta vão, nesta ordem:
 //       1) carros PARECIDOS do nosso estoque (mesma faixa), pra tentar encaixar o cliente;
 //       2) por último, a opção de REPASSE — só Ref. + preço final (margem pela regra por
@@ -141,26 +142,29 @@ async function processar(sb: Sb, cfg: GrupoConfig, input: EncomendaInput, text: 
 
   const carros = await buscarMarketplace(sb, cfg, pedido);
 
-  // ── Tem o carro: responde com o link (como sempre foi) ──
+  // O repasse é consultado SEMPRE (17/12/2026): com ou sem o carro no totexmotors.com.
+  const repasse = await buscarRepasse(sb, cfg, pedido, []).catch((e) => {
+    console.warn("[encomendas] repasse falhou:", (e as Error).message);
+    return [] as RepasseOferta[];
+  });
+
+  // ── Tem o carro: responde com o link e, por último, a opção de repasse (se houver) ──
   if (carros.length > 0) {
     if (!(await dentroDoLimite(sb, cfg))) {
       await registrar(sb, cfg, input, text, pedido, { status: "sem_resposta", carros, erro: "limite de respostas por hora" });
       return;
     }
-    const resposta = montarResposta(input.senderName, pedido, carros);
+    const resposta = montarResposta(input.senderName, pedido, carros, repasse);
     await enviarNoGrupo(sb, cfg, resposta, input.messageId, true);
     await registrar(sb, cfg, input, text, pedido, {
-      status: "respondido", carros, resposta, respondido_at: new Date().toISOString(),
+      status: "respondido", carros, repasse_ofertas: repasse, resposta, respondido_at: new Date().toISOString(),
     });
-    console.log(`[encomendas] respondido: ${pedido.modelo} → ${carros.length} carro(s)`);
+    await avisarGestor(sb, cfg, pedido, input.senderName, repasse);
+    console.log(`[encomendas] respondido: ${pedido.modelo} → ${carros.length} carro(s), ${repasse.length} de repasse`);
     return;
   }
 
   // ── Não tem: pedido fica ABERTO. Estoque parecido primeiro, repasse por último. ──
-  const repasse = await buscarRepasse(sb, cfg, pedido, []).catch((e) => {
-    console.warn("[encomendas] repasse falhou:", (e as Error).message);
-    return [] as RepasseOferta[];
-  });
   const similares = await buscarSimilares(sb, cfg, pedido, repasse[0]?.preco ?? null).catch((e) => {
     console.warn("[encomendas] similares falhou:", (e as Error).message);
     return [] as Carro[];
@@ -531,7 +535,7 @@ async function buscarRepasse(sb: Sb, cfg: GrupoConfig, p: Pedido, ignorarRefs: s
   const dias = Math.max(1, Number(cfg.repasse_dias ?? 7));
   const desde = new Date(Date.now() - dias * 86_400_000).toISOString();
   const { data: posts } = await sb.from("repasse_relay_posts")
-    .select("ref_code, modelo, preco_final, created_at")
+    .select("ref_code, modelo, preco_final, created_at, source_text")
     .in("config_id", ids).in("status", ["posted", "catalogado"]).gte("created_at", desde)
     .not("ref_code", "is", null).not("preco_final", "is", null)
     .order("created_at", { ascending: false }).limit(1000);
@@ -577,11 +581,12 @@ function linhasRepasse(ofertas: RepasseOferta[]): string {
 
 const AVISO_GESTOR = "fale com o gestor antes de oferecer";
 
-function montarResposta(nome: string | undefined, p: Pedido, carros: Carro[]): string {
+function montarResposta(nome: string | undefined, p: Pedido, carros: Carro[], repasse: RepasseOferta[] = []): string {
   const um = carros.length === 1;
   return (
     `🔎 ${quemFala(nome)}${um ? "encontrei no" : `encontrei ${carros.length} opções no`} *totexmotors.com* pro seu pedido de *${p.modelo}*:\n\n` +
     linhasCarros(carros) +
+    (repasse.length > 0 ? `\n\n📦 Também tem no repasse (${AVISO_GESTOR}):\n${linhasRepasse(repasse)}` : "") +
     `\n\nQuer ver de perto ou fazer uma simulação? É só responder aqui.`
   );
 }

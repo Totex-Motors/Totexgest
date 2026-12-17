@@ -5,6 +5,7 @@ import {
   matchRepasse,
   modelWords,
   pickSimilares,
+  repasseMatches,
   titleMatches,
   yearFrom,
 } from "../../../supabase/functions/_shared/encomendas-match";
@@ -36,6 +37,49 @@ describe("titleMatches", () => {
     expect(modelWords("Onix 2020")).toEqual(["onix"]);
     expect(titleMatches("", "Chevrolet Onix")).toBe(false);
     expect(titleMatches("2020", "Chevrolet Onix 2020")).toBe(false);
+  });
+});
+
+describe("titleMatches — hífen e espaço", () => {
+  it("HRV acha HR-V e HR-V acha HRV", () => {
+    expect(titleMatches("HRV", "Honda HR-V 1.8 16V Flex EXL")).toBe(true);
+    expect(titleMatches("HR-V", "Honda HRV EXL 2018")).toBe(true);
+    expect(titleMatches("HR-V", "Honda HR V 2018")).toBe(true);
+  });
+
+  it("HB 20 acha HB20 e HB20 acha HB 20", () => {
+    expect(titleMatches("HB 20", "Hyundai HB20 1.0 Comfort 2022")).toBe(true);
+    expect(titleMatches("HB20", "Hyundai HB 20 2022")).toBe(true);
+    expect(titleMatches("HB20", "Hyundai HB20S 2022")).toBe(false);
+  });
+
+  it("T Cross, T-Cross e TCross são o mesmo carro", () => {
+    expect(titleMatches("T Cross", "Volkswagen T-Cross Highline")).toBe(true);
+    expect(titleMatches("T-Cross", "VW TCross 2023")).toBe(true);
+    expect(titleMatches("tcross", "Volkswagen T Cross 200 TSI")).toBe(true);
+  });
+
+  it("continua exigindo a palavra inteira", () => {
+    expect(titleMatches("Gol", "Volkswagen Golf GTI")).toBe(false);
+    expect(titleMatches("Civic Touring", "Honda Civic 2017")).toBe(false);
+  });
+});
+
+describe("repasseMatches — versão no anúncio", () => {
+  it("acha a versão que só está no texto do anúncio", () => {
+    expect(repasseMatches("Civic Touring", "Honda Civic 2017", "CIVIC TOURING 1.5 TURBO 2017 - 80 mil km")).toBe(true);
+    expect(repasseMatches("Montana Premier", "Chevrolet Montana 2024", "Montana Premier 1.2 turbo aut, única dona")).toBe(true);
+  });
+
+  it("não aceita a versão errada nem carro citado só no anúncio", () => {
+    expect(repasseMatches("Civic Touring", "Honda Civic 2017", "Civic EXL 2.0 2017")).toBe(false);
+    expect(repasseMatches("Civic Touring", "Toyota Corolla 2020", "Corolla XEi, aceito troca por Civic Touring")).toBe(false);
+    expect(repasseMatches("Civic", "Toyota Corolla 2020", "aceito troca por Civic")).toBe(false);
+  });
+
+  it("sem anúncio vale só o título", () => {
+    expect(repasseMatches("HB20", "Hyundai HB20 2022")).toBe(true);
+    expect(repasseMatches("Civic Touring", "Honda Civic 2017")).toBe(false);
   });
 });
 
@@ -73,6 +117,17 @@ describe("matchRepasse", () => {
     expect(matchRepasse(pedido({ modelo: "Tank", precoMax: 250000 }), posts)).toHaveLength(0);
     expect(matchRepasse(pedido({ modelo: "Corolla", anoMin: 2022, anoMax: 2023 }), posts)).toHaveLength(0);
     expect(matchRepasse(pedido({ modelo: "Corolla", anoMin: 2021, anoMax: 2022 }), posts)).toHaveLength(1);
+  });
+
+  it("usa o anúncio pra achar a versão, sem devolver o anúncio na oferta", () => {
+    const comAnuncio = [
+      { ref_code: "R1-1612-1000", modelo: "Honda Civic 2017", preco_final: 115000, created_at: "2026-12-16T13:00:00Z", source_text: "Civic Touring 1.5 turbo 2017, loja do João 11 99999-0000" },
+      { ref_code: "R1-1612-1100", modelo: "Honda Civic 2017", preco_final: 99000, created_at: "2026-12-16T14:00:00Z", source_text: "Civic EXL 2017" },
+    ];
+    const r = matchRepasse(pedido({ modelo: "Civic Touring", anoMin: 2017, anoMax: 2017 }), comAnuncio);
+    expect(r.map((o) => o.ref)).toEqual(["R1-1612-1000"]);
+    expect(Object.keys(r[0]).sort()).toEqual(["ano", "postado_em", "preco", "ref", "titulo"]);
+    expect(JSON.stringify(r)).not.toContain("João");
   });
 
   it("pula as Refs. que já foram avisadas", () => {
