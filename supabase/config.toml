@@ -291,3 +291,7 @@ verify_jwt = false
 # "run" valida o acesso do usuário internamente)
 [functions.encomendas-recheck]
 verify_jwt = false
+
+# avisos fixos de grupo (cron pg_cron de 5 em 5 min, x-internal-token)
+[functions.group-recurring-posts]
+verify_jwt = false
